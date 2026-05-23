@@ -49,7 +49,7 @@ import { ProcessManager, type EngineWorkerFactory } from "./threading/process-ma
 import { createExecHostClient } from "./threading/exec-host";
 import type { SyncChannelHandle } from "./threading/sync-channel";
 import * as posixPath from "./polyfills/path";
-import { exports as resolveExports } from "resolve.exports";
+import { exports as resolveExports, imports as resolveImportsField } from "resolve.exports";
 
 /** A loaded module's record (Node's `Module` shape, trimmed to what we use). */
 export interface ModuleRecord {
@@ -343,6 +343,15 @@ export class ScriptEngine {
     if (specifier.startsWith("node:")) {
       throw this.notFound(specifier); // unknown builtin — loud, no fallback
     }
+    // `#`-prefixed package-internal subpath imports (the package.json `imports`
+    // field — the `#` analogue of `exports`). Resolved against the nearest
+    // owning package.json walking up from `fromDir` (e.g. Vite 7 deps import
+    // `#module-sync-enabled`). No silent fallthrough — unknown `#x` is loud.
+    if (specifier.startsWith("#")) {
+      const hit = this.resolveImports(specifier, fromDir);
+      if (hit) return hit;
+      throw this.notFound(specifier);
+    }
     if (specifier.startsWith("/") || specifier.startsWith("./") || specifier.startsWith("../")) {
       const base = posixPath.resolve(fromDir, specifier);
       const hit = this.resolveAsFile(base) ?? this.resolveAsDirectory(base);
@@ -364,12 +373,12 @@ export class ScriptEngine {
   }
 
   // Try `p`'s package.json (main/exports), then `p/index.*`.
-  private resolveAsDirectory(p: string): string | null {
+  private resolveAsDirectory(p: string, requireCond = false): string | null {
     if (!this.vol.existsSync(p) || !this.vol.statSync(p).isDirectory()) return null;
     const pkgPath = posixPath.join(p, "package.json");
     if (this.vol.existsSync(pkgPath)) {
       const pkg = JSON.parse(this.vol.readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
-      const fromExports = this.resolveExportsField(pkg, ".");
+      const fromExports = this.resolveExportsField(pkg, ".", requireCond);
       if (fromExports) {
         const target = this.resolveAsFile(posixPath.join(p, fromExports));
         if (target) return target;
@@ -384,7 +393,7 @@ export class ScriptEngine {
   }
 
   // Walk up `node_modules` directories from `fromDir` looking for the package.
-  private resolveNodeModules(specifier: string, fromDir: string): string | null {
+  private resolveNodeModules(specifier: string, fromDir: string, requireCond = false): string | null {
     const { pkgName, subpath } = splitBareSpecifier(specifier);
     let dir = posixPath.resolve(fromDir);
     for (;;) {
@@ -392,11 +401,11 @@ export class ScriptEngine {
       if (this.vol.existsSync(pkgDir)) {
         const pkgJsonPath = posixPath.join(pkgDir, "package.json");
         if (subpath === ".") {
-          const hit = this.resolveAsDirectory(pkgDir);
+          const hit = this.resolveAsDirectory(pkgDir, requireCond);
           if (hit) return hit;
         } else if (this.vol.existsSync(pkgJsonPath)) {
           const pkg = JSON.parse(this.vol.readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
-          const mapped = this.resolveExportsField(pkg, "./" + subpath);
+          const mapped = this.resolveExportsField(pkg, "./" + subpath, requireCond);
           const candidate = mapped ? posixPath.join(pkgDir, mapped) : posixPath.join(pkgDir, subpath);
           const hit = this.resolveAsFile(candidate) ?? this.resolveAsDirectory(candidate);
           if (hit) return hit;
@@ -412,13 +421,61 @@ export class ScriptEngine {
     }
   }
 
+  // Resolve a `#`-prefixed package-internal import against the nearest owning
+  // package.json `imports` map, walking up from `fromDir`. The mapped target is
+  // either a path inside that package (`./…`) or a bare specifier (→ that
+  // package's node_modules). Returns the resolved VFS path, or null.
+  private resolveImports(specifier: string, fromDir: string): string | null {
+    let dir = posixPath.resolve(fromDir);
+    for (;;) {
+      const pkgJsonPath = posixPath.join(dir, "package.json");
+      if (this.vol.existsSync(pkgJsonPath)) {
+        const pkg = JSON.parse(this.vol.readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
+        if (pkg.imports) {
+          let mapped: string | null = null;
+          try {
+            const out = resolveImportsField(pkg as never, specifier, { browser: true, conditions: ["default"] });
+            mapped = out && out.length > 0 ? out[0] : null;
+          } catch {
+            mapped = null;
+          }
+          if (mapped) {
+            // A relative target lives inside this package; a bare one resolves
+            // through node_modules from this package's directory.
+            if (mapped.startsWith("./") || mapped.startsWith("../") || mapped.startsWith("/")) {
+              const abs = posixPath.resolve(dir, mapped);
+              const hit = this.resolveAsFile(abs) ?? this.resolveAsDirectory(abs);
+              if (hit) return hit;
+            } else {
+              const hit = this.resolveNodeModules(mapped, dir);
+              if (hit) return hit;
+            }
+          }
+        }
+        // The first package.json found (with or without a matching import) is the
+        // owning package — don't keep walking past it.
+        break;
+      }
+      const parent = posixPath.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return null;
+  }
+
   // Use `resolve.exports` to map a subpath through a package.json `exports`
   // field (conditions: import/require/default + browser/node). Returns the
   // first target, or null if no `exports` map / no match.
-  private resolveExportsField(pkg: Record<string, unknown>, subpath: string): string | null {
+  private resolveExportsField(pkg: Record<string, unknown>, subpath: string, requireCond = false): string | null {
     if (!pkg.exports) return null;
     try {
-      const out = resolveExports(pkg as never, subpath, { browser: true, conditions: ["require", "default"] });
+      // Default is the `import`/browser condition (a native package like
+      // `@node-rs/argon2-wasm32-wasi` exposes its loadable WASM build there, not
+      // under `require` which points at a `.node` binding FNE can't load). The
+      // CJS `require.resolve` PATH passes `requireCond` so a package's resolved
+      // *path* matches Node's CJS resolver (e.g. rollup → dist/rollup.js), which
+      // version-probing tools (Vite's `resolveDependencyVersion`) depend on.
+      const out = resolveExports(pkg as never, subpath, { browser: true, require: requireCond, conditions: ["default"] });
       return out && out.length > 0 ? out[0].replace(/^\.\//, "") : null;
     } catch {
       return null;
@@ -445,7 +502,21 @@ export class ScriptEngine {
       if (resolved.startsWith("core:")) return getCoreModule(resolved.slice(5));
       return this.loadModule(resolved);
     };
-    require.resolve = (id: string): string => this.resolve(id, fromDir);
+    // `require.resolve` is a PATH query, not a load. When a bare package is
+    // genuinely installed in node_modules, return its REAL resolved path even if
+    // FNE shadows it with a core polyfill (e.g. `rollup`/`esbuild`): tools read
+    // the resolved package's `package.json` for its version (Vite's
+    // `resolveDependencyVersion` does `path.resolve(require.resolve(dep),
+    // '../../package.json')`). `require()`/`import` still get the polyfill — only
+    // the resolved PATH points at the real install, matching Node's behaviour.
+    require.resolve = (id: string): string => {
+      const isBare = !id.startsWith("/") && !id.startsWith(".") && !id.startsWith("node:");
+      if (isBare) {
+        const real = this.resolveNodeModules(id, fromDir, /* requireCond */ true);
+        if (real) return real;
+      }
+      return this.resolve(id, fromDir);
+    };
     require.cache = this.cache;
     return require;
   }

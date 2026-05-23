@@ -61,6 +61,13 @@ describe("url helpers", () => {
     expect(injectPreviewScript("<body><p>", "X")).toMatch(/<body>.*data-fp-preview/);
     expect(injectPreviewScript("plain", "X")).toMatch(/^<script data-fp-preview>X<\/script>plain/);
   });
+  it("injectPreviewScript keeps a leading <!doctype html> FIRST (no Quirks Mode)", () => {
+    // A doc with no <head>/<body> but a leading doctype (e.g. the SCSS demo page)
+    // must keep the doctype as the very first bytes, with the script AFTER it.
+    const out = injectPreviewScript('<!doctype html><meta charset="utf-8"><div>hi</div>', "X");
+    expect(out.startsWith("<!doctype html>")).toBe(true); // doctype still first → Standards Mode
+    expect(out).toMatch(/^<!doctype html><script data-fp-preview>X<\/script>/i);
+  });
 });
 
 describe("RequestProxy — preview", () => {

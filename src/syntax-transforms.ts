@@ -83,7 +83,21 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
   const hasDefault = body.some((n) => n.type === "ExportDefaultDeclaration");
   const hasNamed = body.some((n) => n.type === "ExportNamedDeclaration" || n.type === "ExportAllDeclaration");
   const mixed = hasDefault && hasNamed; // default + named can't both clobber module.exports
-  const hoistedFns: string[] = [];
+  // Ready-to-emit `exports.X = Y` statements hoisted to the very top (see below).
+  const hoisted: string[] = [];
+  // Names of top-level function declarations — these are VALUE-hoisted by JS, so
+  // their exports can safely be assigned at the top so a circular importer sees
+  // them during a partial load (e.g. bundler chunks that re-export a helper like
+  // `getDefaultExportFromCjs` and circularly require each other).
+  const topLevelFnNames = new Set<string>();
+  for (const n of body) {
+    if (n.type === "FunctionDeclaration" && (n.id as AstNode | undefined)?.name) {
+      topLevelFnNames.add((n.id as AstNode).name as string);
+    } else if (n.type === "ExportNamedDeclaration" && (n.declaration as AstNode | null)?.type === "FunctionDeclaration") {
+      const id = (n.declaration as AstNode).id as AstNode | undefined;
+      if (id?.name) topLevelFnNames.add(id.name as string);
+    }
+  }
 
   for (const node of body) {
     if (node.type === "ImportDeclaration") {
@@ -91,7 +105,7 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
     } else if (node.type === "ExportDefaultDeclaration") {
       collectExportDefault(node, mixed, patches);
     } else if (node.type === "ExportNamedDeclaration") {
-      collectExportNamed(node, patches, hoistedFns);
+      collectExportNamed(node, patches, hoisted, topLevelFnNames);
     } else if (node.type === "ExportAllDeclaration") {
       const src = JSON.stringify((node.source as AstNode).value);
       const exported = node.exported as AstNode | null;
@@ -105,8 +119,8 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
 
   // Function decls are value-hoisted, so assigning their exports at the very
   // top lets circular consumers see them during a partial load.
-  if (hoistedFns.length > 0) {
-    patches.push([0, 0, hoistedFns.map((n) => `exports.${n} = ${n};`).join("\n") + "\n"]);
+  if (hoisted.length > 0) {
+    patches.push([0, 0, hoisted.join(";\n") + ";\n"]);
   }
 }
 
@@ -158,12 +172,13 @@ function collectExportDefault(node: AstNode, mixed: boolean, patches: Patch[]): 
   }
 }
 
-function collectExportNamed(node: AstNode, patches: Patch[], hoistedFns: string[]): void {
+function collectExportNamed(node: AstNode, patches: Patch[], hoisted: string[], topLevelFnNames: Set<string>): void {
   const decl = node.declaration as AstNode | null;
   if (decl) {
     if (decl.type === "FunctionDeclaration") {
       patches.push([node.start, decl.start, ""]);
-      hoistedFns.push((decl.id as AstNode).name as string);
+      const name = (decl.id as AstNode).name as string;
+      hoisted.push(`exports.${name} = ${name}`);
     } else if (decl.type === "ClassDeclaration") {
       const name = (decl.id as AstNode).name as string;
       patches.push([node.start, decl.start, ""]);
@@ -196,10 +211,18 @@ function collectExportNamed(node: AstNode, patches: Patch[], hoistedFns: string[
     }
     patches.push([node.start, node.end, lines.join(";\n") + ";"]);
   } else {
-    const lines = (node.specifiers as AstNode[]).map(
-      (s) => `exports.${(s.exported as AstNode).name} = ${(s.local as AstNode).name}`,
-    );
-    patches.push([node.start, node.end, lines.join(";\n") + ";"]);
+    // `export { a, fn as C }` (local bindings). A spec whose local is a
+    // value-hoisted top-level function declaration is HOISTED to the top (so a
+    // circular importer sees it during a partial load — the bundler-chunk
+    // helper case); the rest are assigned in place at end-of-statement.
+    const inPlace: string[] = [];
+    for (const s of node.specifiers as AstNode[]) {
+      const local = (s.local as AstNode).name as string;
+      const exported = (s.exported as AstNode).name as string;
+      if (topLevelFnNames.has(local)) hoisted.push(`exports.${exported} = ${local}`);
+      else inPlace.push(`exports.${exported} = ${local}`);
+    }
+    patches.push([node.start, node.end, inPlace.length ? inPlace.join(";\n") + ";" : ""]);
   }
 }
 

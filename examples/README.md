@@ -28,8 +28,17 @@ browser** for the widest support (SAB + WebGL + service worker).
 | [npm-install](./npm-install/) | `fp.install(['…'])` from the real npm registry, then `require()` it | ✅ headless |
 | [express](./express/) | `npm install express` → run a real Express server → live preview | browser¹ |
 | [http-preview](./http-preview/) | run an HTTP server in the runtime → live **iframe preview** via the service worker | browser |
+| [sse-stream](./sse-stream/) | **P14a** streaming HTTP — a Node SSE server streams events to the iframe's `EventSource` (no buffering) | browser |
+| [ws-echo](./ws-echo/) | **P14b** WebSocket bridge — iframe `new WebSocket()` → SW → in-engine `ws` server, echoed live | browser |
+| [hmr](./hmr/) | **P14c** HMR mechanism — `chokidar` watch → hot-update over the WS bridge → iframe re-imports | browser |
+| [scss](./scss/) | **P14c** real pure-JS `sass` compiled through the engine (vars/nesting/mixins/`@use`) | ✅ headless |
+| [react](./react/) | **P14c harness** — `npm install vite + react`, boot Vite's dev server, preview (surfaces live status) | browser³ |
+| [vue](./vue/) | **P14c harness** — `npm install vite + vue`, boot Vite's dev server, preview (surfaces live status) | browser³ |
+| [next](./next/) | **P14c harness** — `npm install next`, boot `next({dev:true})` (long pole; surfaces live status) | browser³ |
+| [nuxt](./nuxt/) | **P14c harness** — `npm install nuxt`, boot Nitro+Vite (heaviest; surfaces live status) | browser³ |
 | [three-app](./three-app/) | `npm install three` → an interactive 3D scene (drag/zoom) rendered live (real WebGL/GPU) | browser |
 | [child-process](./child-process/) | `fp.spawn('node', …)` — a real sub-process in a Web Worker over the shared VFS | browser² |
+| [process-stream](./process-stream/) | **P14a** streaming `proc.output` — read a spawned process's stdout as a live `ReadableStream` | browser² |
 | [worker-threads](./worker-threads/) | a real `worker_threads.Worker` exchanging messages | browser² |
 | [multi-boot](./multi-boot/) | several independent runtimes on one page, each with an isolated FS | ✅ headless |
 | [snapshot-persistence](./snapshot-persistence/) | `snapshot()` / `save()` / `load()` — persist the workspace to IndexedDB across reloads | ✅ headless |
@@ -38,6 +47,10 @@ browser** for the widest support (SAB + WebGL + service worker).
 ² The Web Worker loads cleanly + the mechanism is covered by the Node test suite; the SharedArrayBuffer
   bridge can't complete under headless test harnesses (virtual-time freezes `Atomics.waitAsync`), so
   **open these in a real browser tab**.
+³ **Status-surfacing harnesses, not finished demos.** Real framework dev-server boots are an in-progress
+  bring-up — each page installs the framework, attempts the boot, and shows the exact current status in an
+  on-page log (working = the app renders in the frame). They exist so you can see what works today and what
+  doesn't. Open in a real browser.
 
 ## The recommended pattern (how real apps + AI should build)
 

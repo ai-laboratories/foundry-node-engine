@@ -96,6 +96,11 @@ export function injectPreviewScript(html: string, script: string): string {
   const tag = `<script data-fp-preview>${script}</script>`;
   if (html.includes("</head>")) return html.replace("</head>", `${tag}</head>`);
   if (html.includes("<body")) return html.replace(/(<body[^>]*>)/, `$1${tag}`);
+  // No <head>/<body> to anchor to. A leading `<!doctype html>` MUST stay the
+  // very first thing in the document — prepending the script before it drops the
+  // browser into Quirks Mode — so inject right AFTER the doctype when present.
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
+  if (doctype) return html.slice(0, doctype[0].length) + tag + html.slice(doctype[0].length);
   return tag + html;
 }
 

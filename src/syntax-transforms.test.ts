@@ -72,6 +72,26 @@ describe("export rewriting", () => {
     expect(out(2, 3)).toBe(5);
   });
 
+  it("hoists a renamed function-decl export (`export { fn as C }`) above its declaration (circular-safe)", () => {
+    // A bundler chunk re-exports a helper under a short alias and is circularly
+    // imported by a sibling that calls it at top level during the partial load
+    // (e.g. Vite's `getDefaultExportFromCjs as C`). The aliased export must be
+    // assigned at the TOP — function decls are value-hoisted — so the circular
+    // importer sees it. (Before this fix it was assigned at end-of-module and the
+    // circular importer got `undefined`.)
+    const cjs = esmToCjs("function getDefaultExportFromCjs(x){return x;}\nexport { getDefaultExportFromCjs as C };");
+    const expIdx = cjs.indexOf("exports.C =");
+    const fnIdx = cjs.indexOf("function getDefaultExportFromCjs");
+    expect(expIdx).toBeGreaterThanOrEqual(0);
+    expect(expIdx).toBeLessThan(fnIdx); // hoisted ABOVE the declaration
+    expect((runCjs(cjs) as { C: (n: number) => number }).C(7)).toBe(7); // and works
+  });
+
+  it("a renamed NON-function export (`export { obj as C }`) stays in place (not hoisted)", () => {
+    const cjs = esmToCjs("const obj = { v: 1 }; export { obj as C };");
+    expect((runCjs(cjs) as { C: { v: number } }).C.v).toBe(1);
+  });
+
   it("export const / function (named)", () => {
     const out = runCjs(esmToCjs("export const x = 1; export function f(){return 2;}")) as Record<string, unknown>;
     expect(out.x).toBe(1);
