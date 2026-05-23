@@ -80,6 +80,16 @@ pnpm test       # vitest
 pnpm typecheck  # tsc --noEmit
 ```
 
+## Documentation & examples
+
+- [docs/how-it-works.md](./docs/how-it-works.md) — architecture (VFS, engine, threading, shell, npm, preview).
+- [docs/service-worker-setup.md](./docs/service-worker-setup.md) — serving `/__sw__.js` + cross-origin isolation (Vite / Next / custom) + the page↔SW preview bridge.
+- [examples/](./examples/) — runnable browser demos: `basic`, `terminal` (xterm), `npm-install`, `http-preview` (live iframe), `three-app` (live WebGL), `snapshot-persistence`. Run with:
+
+  ```bash
+  pnpm build && node examples/serve.js   # → http://localhost:4400
+  ```
+
 ## License
 
 Proprietary — © FlowFoundry. All rights reserved. `UNLICENSED`.

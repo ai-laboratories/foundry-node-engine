@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — npm install</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
+      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 320px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
+      .stdout { color: #a8e6a3; } .stderr { color: #e68a8a; } .info { color: #7cf; } .dim { color: #567; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — npm install</h1>
+    <p>Installs real packages from <code>registry.npmjs.org</code> into the in-browser node_modules, then <code>require()</code>s them. (Needs network.)</p>
+    <div id="out"></div>
+
+    <script type="module">
+      import { FoundryNodeEngine } from "/dist/index.js";
+      const el = document.getElementById("out");
+      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+
+      try {
+        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — run via `node examples/serve.js`.", "stderr");
+
+        const fp = await FoundryNodeEngine.boot({
+          files: { "/app/package.json": JSON.stringify({ name: "demo", version: "1.0.0", dependencies: {} }) },
+        });
+        fp.on("output", (t) => log(t.replace(/\n$/, ""), "dim"));
+
+        log("$ npm install ms left-pad", "info");
+        const r = await fp.install(["ms", "left-pad"]);
+        log(r.stdout.trim() || `done (exit ${r.exitCode})`, "stdout");
+
+        log("\n$ node use.js", "info");
+        fp.fs.writeFileSync("/app/use.js", `
+          const ms = require('ms');
+          const leftPad = require('left-pad');
+          const fs = require('fs');
+          const out = [
+            "ms('2 days')      = " + ms('2 days'),
+            "ms(90000)         = " + ms(90000),
+            "leftPad('7', 4, 0)= " + leftPad('7', 4, '0'),
+            "ms@" + require('ms/package.json').version + ", left-pad@" + require('left-pad/package.json').version,
+          ].join('\\n');
+          fs.writeFileSync('/app/out.txt', out);
+          console.log(out);
+        `);
+        fp.run("/app/use.js");
+        log("\nresult file:", "info");
+        log(fp.fs.readFileSync("/app/out.txt", "utf8"), "stdout");
+      } catch (e) {
+        log("ERROR: " + (e && e.message), "stderr");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

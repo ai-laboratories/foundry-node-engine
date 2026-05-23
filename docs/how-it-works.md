@@ -1,0 +1,119 @@
+# How FoundryNodeEngine works
+
+FoundryNodeEngine runs **real Node.js code inside a browser tab** — no server, no
+container, no remote execution. This document explains the pieces and how they
+fit together. (For the public API, see the [README](../README.md); for the live
+preview pipeline, see [service-worker-setup.md](./service-worker-setup.md).)
+
+## The 30-second version
+
+```ts
+import { FoundryNodeEngine } from "foundry-node-engine";
+
+const fp = await FoundryNodeEngine.boot({
+  files: { "/app/server.js": `require('http').createServer((_, r) => r.end('hi')).listen(3000);` },
+});
+fp.run("/app/server.js");                       // start a server in the runtime
+const res = await fp.request(3000, { path: "/" }); // hit it (→ "hi")
+```
+
+`boot()` must run in a **cross-origin-isolated** context (so `SharedArrayBuffer`
+is available); it throws a clear error otherwise.
+
+## Architecture at a glance
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  FoundryNodeEngine SDK  (FoundryNodeEngine.boot → fs/run/spawn/   │
+│                          install/request/snapshot/createTerminal) │
+├───────────────┬───────────────┬───────────────┬──────────────────┤
+│ ScriptEngine  │ Shell         │ PackageInstaller│ RequestProxy     │
+│ (CJS/ESM,     │ (parser +     │ (npm registry + │ (+ service       │
+│  resolver,    │ interpreter + │  semver +       │  worker → live   │
+│  ~53 polyfills)│ git/npm cmds) │  tar + bundler) │  preview)        │
+├───────────────┴───────────────┴───────────────┴──────────────────┤
+│ MemoryVolume (VFS)   │   threading: ProcessManager + sync-channel  │
+│ files/dirs/symlinks  │   (Web Workers + SharedArrayBuffer)         │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+## The pieces
+
+### MemoryVolume — the virtual filesystem
+An in-memory tree of files, directories, and symlinks with the full Node `fs`
+surface (stat, modes, mtimes, recursive ops, `ENOENT`/`EEXIST`/… `SystemError`
+codes, binary + utf8), a change feed (for `chokidar`/watch), and a portable,
+versioned **snapshot** format (`fp.snapshot()` / `restore()`). All `npm install`
+output, generated files, and edits live here.
+
+### ScriptEngine — the module system
+Executes everything as CommonJS through one synchronous executor:
+1. **Resolve** a specifier the Node way — core builtins, relative/absolute with
+   extension + index + directory `main`, and bare `node_modules` walks honouring
+   `package.json` `exports` (via `resolve.exports`).
+2. **Transform** — `.json` parsed; `.ts/.tsx/.jsx` via esbuild; ES-module JS via
+   an acorn-based ESM→CJS rewrite; plain CJS runs as-is.
+3. **Wrap** in the CJS scope (`require`/`module`/`exports`/`__filename`/
+   `__dirname`/`process`) and run, caching by resolved filename.
+
+~53 Node built-ins are reimplemented as adapters (`fs`, `http(s)`, `net`,
+`stream`, `crypto`, `zlib`, `events`, `buffer`, `path`, `util`, `os`, `process`,
+`child_process`, `worker_threads`, `readline`, `vm`, `wasi`, …) over the VFS +
+browser primitives.
+
+### Threading — Web Workers + SharedArrayBuffer
+A spawned process (`fp.spawn('node', ['x.js'])`) runs the engine in a **real Web
+Worker** over the *same* VFS. Because the files live on the main thread, the
+worker reaches them **synchronously** through a `SharedArrayBuffer` sync-channel
+(the worker blocks on `Atomics.wait`; the main thread serves file ops with
+`Atomics.waitAsync`). The same mechanism powers `worker_threads.Worker`, napi-rs
+WASM addons (shared `WebAssembly.Memory`), synchronous TS transforms, and
+`child_process.execSync` of async commands. **This is why SAB — and cross-origin
+isolation — are required.**
+
+### Shell — a real bash-ish interpreter
+A tokenizer → parser → interpreter with pipes, redirects, `&&`/`||`, subshells,
+command substitution, and a command set: file-ops (`ls`/`cat`/`cp`/…), text
+(`grep`/`sed`/`head`/…), `node`, the `npm`/`pnpm`/`yarn`/`bun` front-ends, and a
+**hand-rolled git** (real SHA-1 object store, packfiles, smart-HTTP clone/push).
+`createTerminal()` binds this to an xterm in the UI.
+
+### PackageInstaller — npm in the browser
+`fp.install(['react'])` (or `npm install` in the shell) fetches packuments +
+tarballs from the npm registry, resolves semver, extracts the `.tgz` (gzip via
+pako + ustar), and writes the tree into the VFS `node_modules` — after which the
+ScriptEngine resolver `require()`s it like Node would.
+
+### RequestProxy + service worker — live preview
+When the app calls `server.listen(3000)`, the server registers in the engine's
+`ServerRegistry`. `fp.request(port, …)` dispatches to it directly; for an
+**iframe preview**, a service worker intercepts the iframe's requests and
+forwards them to the runtime over a `MessagePort` (see
+[service-worker-setup.md](./service-worker-setup.md)).
+
+### The SDK — `FoundryNodeEngine.boot()`
+The public façade that composes all of the above. Key methods: `fs.*`, `run`,
+`spawn`, `install`, `request`, `port`/`ports`, `snapshot`/`restore`,
+`save`/`load` (IndexedDB + LRU), `createTerminal`, `setPreviewScript`; events
+`output` / `error` / `server-ready` / `exit`.
+
+## Why cross-origin isolation is non-negotiable
+
+The synchronous cross-thread machinery needs `SharedArrayBuffer`, which the
+browser only grants a document served with:
+
+```
+Cross-Origin-Embedder-Policy: require-corp   (or: credentialless)
+Cross-Origin-Opener-Policy:   same-origin
+```
+
+`boot()` checks `canUseSyncChannel()` and throws loudly if isolation is missing —
+there is no degraded non-SAB mode. The package exports `studioHeaderRules`,
+`ISOLATION_HEADERS`, and the `canUseSyncChannel()` guard to help you wire this.
+
+## Where it runs best
+
+`boot()` is designed to run **inside a Web Worker** (the "runtime worker"): the
+isolated page spawns it, and because it's already off the main thread, the
+engine's blocking sync-channel is legal there. Long-running preview servers run
+in that runtime engine (`fp.run`); `fp.spawn` is for one-shot sub-processes.

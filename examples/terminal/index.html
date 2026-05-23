@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — terminal</title>
+    <link rel="stylesheet" href="https://esm.sh/@xterm/xterm@5.5.0/css/xterm.css" />
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
+      #term { background: #000; border: 1px solid #283; border-radius: 8px; padding: 10px; height: 420px; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — terminal</h1>
+    <p>A real shell over the runtime, bound to xterm.js. Try: <code>ls</code>, <code>cat readme.md</code>, <code>echo hi | wc -c</code>, <code>node -e "console.log(2**10)"</code>.</p>
+    <div id="term"></div>
+
+    <script type="module">
+      import { FoundryNodeEngine } from "/dist/index.js";
+      import { Terminal } from "https://esm.sh/@xterm/xterm@5.5.0";
+      import { FitAddon } from "https://esm.sh/@xterm/addon-fit@0.10.0";
+
+      const term = new Terminal({ cursorBlink: true, fontSize: 13, theme: { background: "#000000" } });
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(document.getElementById("term"));
+      fit.fit();
+      addEventListener("resize", () => fit.fit());
+
+      if (!self.crossOriginIsolated) term.writeln("\x1b[31m⚠ not cross-origin isolated — run via `node examples/serve.js`\x1b[0m");
+
+      const fp = await FoundryNodeEngine.boot({
+        files: {
+          "/app/readme.md": "# Demo workspace\nThis filesystem is entirely in your browser tab.\n",
+          "/app/hello.js": "console.log('hello from a real node process');",
+        },
+      });
+
+      // createTerminal() returns a headless session; bind it to xterm.
+      const session = fp.createTerminal({ prompt: "demo $ " });
+      session.onData((data) => term.write(data));   // runtime → screen
+      term.onData((data) => session.write(data));    // keystrokes → runtime
+      session.onExit(() => term.writeln("\r\n\x1b[36m[session ended]\x1b[0m"));
+      term.focus();
+    </script>
+  </body>
+</html>

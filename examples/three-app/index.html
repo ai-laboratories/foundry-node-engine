@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — three.js</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 14px; }
+      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; }
+      iframe { width: 100%; height: 460px; border: 1px solid #283; border-radius: 8px; background: #000; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — three.js, live</h1>
+    <p>Installs <code>three</code> from npm into the in-browser FS, serves a WebGL app from a runtime HTTP server, and renders it live in the iframe — real GPU, no backend. (Needs network + a Chromium browser.)</p>
+    <div id="status">starting…</div>
+    <iframe id="preview" title="three.js preview"></iframe>
+
+    <script type="module">
+      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/index.js";
+      const status = (t) => (document.getElementById("status").textContent = t);
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+
+        const fp = await FoundryNodeEngine.boot({
+          swUrl: "/__sw__.js",
+          files: { "/app/package.json": JSON.stringify({ name: "three-demo", version: "1.0.0", dependencies: {} }) },
+        });
+
+        status("npm install three …");
+        const inst = await fp.install(["three"]);
+        if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
+
+        // A static server: serves the app HTML, and three's ESM build from node_modules.
+        fp.fs.writeFileSync(
+          "/app/server.js",
+          `const http = require('http');
+           const fs = require('fs');
+           const PAGE = \`<!doctype html><meta charset=utf-8><body style="margin:0;overflow:hidden;background:#000">
+             <canvas id=c style="width:100vw;height:100vh;display:block"></canvas>
+             <script type="module">
+               import * as THREE from '/node_modules/three/build/three.module.js';
+               const canvas = document.getElementById('c');
+               const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+               renderer.setSize(innerWidth, innerHeight);
+               const scene = new THREE.Scene();
+               const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 100);
+               camera.position.z = 4;
+               const cube = new THREE.Mesh(new THREE.BoxGeometry(1.6,1.6,1.6), new THREE.MeshNormalMaterial());
+               scene.add(cube);
+               scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+               addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); });
+               (function loop(){ requestAnimationFrame(loop); cube.rotation.x += 0.01; cube.rotation.y += 0.013; renderer.render(scene, camera); })();
+             <\\/script></body>\`;
+           http.createServer((req, res) => {
+             if (req.url.startsWith('/node_modules/')) {
+               try {
+                 const body = fs.readFileSync('/app' + req.url);
+                 res.writeHead(200, { 'content-type': 'text/javascript' });
+                 return res.end(body);
+               } catch { res.writeHead(404); return res.end('not found'); }
+             }
+             res.writeHead(200, { 'content-type': 'text/html' });
+             res.end(PAGE);
+           }).listen(5173);`,
+        );
+
+        const proxy = proxyForRegistry(fp.getEngine().getServerRegistry());
+        await navigator.serviceWorker.ready;
+        const controller = navigator.serviceWorker.controller
+          || await new Promise((res) => navigator.serviceWorker.addEventListener("controllerchange", () => res(navigator.serviceWorker.controller), { once: true }));
+        const channel = new MessageChannel();
+        const bridge = createProxyBridge(proxy);
+        channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
+        controller.postMessage({ type: "fp:bind" }, [channel.port2]);
+
+        fp.run("/app/server.js");
+        status(`three@${JSON.parse(fp.fs.readFileSync("/app/node_modules/three/package.json", "utf8")).version} installed — rendering live on :${fp.port()}`);
+        document.getElementById("preview").src = previewUrl(5173, "/");
+      } catch (e) {
+        status("ERROR: " + (e && e.message));
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>
