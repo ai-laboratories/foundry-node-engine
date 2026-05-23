@@ -39,6 +39,7 @@ const EXAMPLES = [
   "express",
   "http-preview",
   "sse-stream",
+  "ws-echo",
   "three-app",
   "child-process",
   "process-stream",

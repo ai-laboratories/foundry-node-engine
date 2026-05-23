@@ -189,13 +189,18 @@ export {
   hostAllowed,
   injectPreviewScript,
   PREVIEW_CLIENT_SCRIPT,
+  WEBSOCKET_SHIM,
   FP_PREFIX,
   PREVIEW_PREFIX,
   CORS_PREFIX,
 } from "./request-proxy";
 export type { ProxyRequest, ProxyResponse, RequestProxyOptions } from "./request-proxy";
-export { buildServiceWorker, resolveFetchTarget, parsePortFromNavigation, createProxyBridge } from "./service-worker";
+export { buildServiceWorker, resolveFetchTarget, parsePortFromNavigation, resolveWsPort, createProxyBridge } from "./service-worker";
 export type { ProxyBridgeMessage } from "./service-worker";
+// P14b — the WebSocket bridge (page-side): tunnels a previewed iframe's
+// window.WebSocket through the SW to the in-engine `ws` server.
+export { createWsBridge } from "./ws-bridge";
+export type { WsBridgeMessage } from "./ws-bridge";
 
 // P13 — host integrations: isolation/SW header policy, the framework-agnostic
 // fetch-server, and the Vite plugin. (The Next `/__sw__.js` route lives at

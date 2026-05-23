@@ -57,6 +57,13 @@ describe("buildServiceWorker", () => {
     expect(src).toContain("'end'");
     expect(src).toContain("out.stream"); // streamed into new Response
   });
+  it("relays WebSocket frames both directions (P14b)", () => {
+    expect(src).toContain("function resolveWsPort"); // embedded verbatim
+    expect(src).toContain("wsClients"); // socketId → iframe client map
+    expect(src).toContain("'ws:open'");
+    expect(src).toContain("'ws:send'");
+    expect(src).toContain("'ws:error'");
+  });
   it("is syntactically valid JavaScript", () => {
     // new Function compiles (but doesn't run) the body — catches syntax errors,
     // incl. the embedded toString'd functions.

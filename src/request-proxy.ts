@@ -100,6 +100,96 @@ export function injectPreviewScript(html: string, script: string): string {
 }
 
 /**
+ * The WebSocket shim (P14b) — injected into EVERY previewed HTML document, ahead
+ * of the app's own scripts, so `new WebSocket(...)` in the previewed app is
+ * intercepted before any app code runs.
+ *
+ * A service worker cannot intercept a WebSocket handshake (no `fetch` event
+ * fires for it), so the iframe's `window.WebSocket` is replaced with a shim that
+ * tunnels frames over `navigator.serviceWorker.controller.postMessage` → the SW
+ * → the page-side `createWsBridge` (ws-bridge.ts) → the in-engine `ws` server.
+ * It is a faithful `WebSocket` (EventTarget; CONNECTING/OPEN/CLOSING/CLOSED;
+ * `onopen`/`onmessage`/`onclose`/`onerror` + addEventListener; `send` of
+ * string/ArrayBuffer/TypedArray; `binaryType` arraybuffer|blob; `close(code,
+ * reason)`). It is ALWAYS injected (independent of the replaceable preview
+ * script) because HMR (P14c) depends on it. `socketId` is namespaced per shim
+ * instance (`NS-seq`) so two preview iframes never collide in the SW's map.
+ */
+export const WEBSOCKET_SHIM = `(function(){
+  if (!navigator.serviceWorker) return;
+  var NS = Math.random().toString(36).slice(2), seq = 0;
+  var sockets = new Map();
+  navigator.serviceWorker.addEventListener('message', function(e){
+    var m = e.data || {};
+    if (typeof m.type !== 'string' || m.type.indexOf('ws:') !== 0) return;
+    var s = sockets.get(m.socketId);
+    if (s) s.__recv(m);
+  });
+  // Post to the SW; if it hasn't claimed this client yet, wait for it.
+  function toSW(msg){
+    var c = navigator.serviceWorker.controller;
+    if (c) { c.postMessage(msg); return; }
+    navigator.serviceWorker.ready.then(function(r){ if (r.active) r.active.postMessage(msg); });
+  }
+  var CONNECTING=0, OPEN=1, CLOSING=2, CLOSED=3;
+  class FPWebSocket extends EventTarget {
+    constructor(url, protocols){
+      super();
+      this.url = typeof url === 'string' ? url : String(url);
+      this.protocol = ''; this.extensions = ''; this.bufferedAmount = 0;
+      this.binaryType = 'blob';
+      this.readyState = CONNECTING;
+      this.onopen = this.onmessage = this.onclose = this.onerror = null;
+      this.__id = NS + '-' + (seq++);
+      sockets.set(this.__id, this);
+      toSW({ type: 'ws:open', socketId: this.__id, url: this.url });
+    }
+    send(data){
+      if (this.readyState !== OPEN) throw new DOMException("Failed to execute 'send' on 'WebSocket': still in CONNECTING state.", 'InvalidStateError');
+      var payload;
+      if (typeof data === 'string') payload = data;
+      else if (data instanceof ArrayBuffer) payload = new Uint8Array(data.slice(0));
+      else if (ArrayBuffer.isView(data)) payload = new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      else throw new TypeError('FoundryNodeEngine WebSocket: send accepts string | ArrayBuffer | TypedArray only');
+      toSW({ type: 'ws:send', socketId: this.__id, data: payload });
+    }
+    close(code, reason){
+      if (this.readyState === CLOSED || this.readyState === CLOSING) return;
+      this.readyState = CLOSING;
+      toSW({ type: 'ws:close', socketId: this.__id, code: code || 1000, reason: reason || '' });
+    }
+    __recv(m){
+      if (m.type === 'ws:open-ack') { this.readyState = OPEN; this.__fire('open', Event, {}); }
+      else if (m.type === 'ws:message') { this.__fire('message', MessageEvent, { data: this.__decode(m.data) }); }
+      else if (m.type === 'ws:close') { this.__terminate(m.code, m.reason, true); }
+      else if (m.type === 'ws:error') { this.__fire('error', Event, {}); this.__terminate(1006, m.message, false); }
+    }
+    __decode(data){
+      if (typeof data === 'string') return data;
+      var u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+      if (this.binaryType === 'arraybuffer') return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      return new Blob([u8]);
+    }
+    __terminate(code, reason, wasClean){
+      if (this.readyState === CLOSED) return;
+      this.readyState = CLOSED;
+      sockets.delete(this.__id);
+      this.__fire('close', (typeof CloseEvent !== 'undefined' ? CloseEvent : Event), { code: code, reason: reason || '', wasClean: wasClean });
+    }
+    __fire(type, Ctor, init){
+      var ev;
+      try { ev = new Ctor(type, init); } catch (_e) { ev = new Event(type); }
+      var on = this['on' + type];
+      if (typeof on === 'function') on.call(this, ev);
+      this.dispatchEvent(ev);
+    }
+  }
+  FPWebSocket.CONNECTING = CONNECTING; FPWebSocket.OPEN = OPEN; FPWebSocket.CLOSING = CLOSING; FPWebSocket.CLOSED = CLOSED;
+  FPWebSocket.prototype.CONNECTING = CONNECTING; FPWebSocket.prototype.OPEN = OPEN; FPWebSocket.prototype.CLOSING = CLOSING; FPWebSocket.prototype.CLOSED = CLOSED;
+  window.WebSocket = FPWebSocket;
+})();`;
+
+/**
  * The default live-preview client script — injected into served HTML so the
  * IDE shell can track navigation/errors/console inside the preview iframe. It
  * posts structured messages to the parent window; the IDE listens for them.
@@ -176,9 +266,12 @@ export class RequestProxy {
     let body: ReadableStream<Uint8Array>;
     if (/text\/html/i.test(ct)) {
       // HTML is a document, not a stream: drain it fully, inject the client
-      // script, and re-emit as a single-chunk stream.
+      // scripts, and re-emit as a single-chunk stream. The WebSocket shim
+      // (P14b) is ALWAYS injected (HMR depends on it), ahead of the replaceable
+      // preview script, so `window.WebSocket` is hijacked before app code runs.
       const full = await collectStream(res.body);
-      body = streamFromBytes(enc.encode(injectPreviewScript(dec.decode(full), this.previewScript)));
+      const script = `${WEBSOCKET_SHIM}\n${this.previewScript}`;
+      body = streamFromBytes(enc.encode(injectPreviewScript(dec.decode(full), script)));
       delete headers["content-length"]; // length changed by the injection
     } else {
       // Everything else (JSON, SSE, chunked, binary) streams straight through —

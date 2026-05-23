@@ -27,6 +27,15 @@
  * runtime flushes headers, then a `chunk` message per body chunk, then `end`.
  * The SW reassembles those into a `ReadableStream` it hands to `new Response`,
  * so SSE / chunked responses stream to the preview iframe instead of buffering.
+ *
+ * WEBSOCKETS (P14b): a SW cannot intercept a WebSocket handshake, so the preview
+ * iframe's `window.WebSocket` is replaced by a shim (request-proxy.ts
+ * `WEBSOCKET_SHIM`) that posts `ws:*` messages to the SW. The SW resolves the
+ * target engine port via the same client→port affinity used for fetch
+ * (`resolveWsPort`), relays the frames to the page-side `createWsBridge` over the
+ * runtime `MessagePort`, and routes the bridge's replies back to the originating
+ * iframe client. The SW is a pure relay here — connection/echo/close mechanics
+ * live in the in-engine `ws` polyfill (one implementation).
  */
 
 import { FP_PREFIX, PREVIEW_PREFIX } from "./request-proxy";
@@ -63,6 +72,26 @@ export function parsePortFromNavigation(pathname: string): number | null {
 }
 
 /**
+ * Resolve the in-engine target port for a previewed iframe's `new WebSocket(url)`
+ * (P14b) — the WebSocket analogue of `resolveFetchTarget`'s affinity routing.
+ *   - an explicit port in the URL (`ws://localhost:3000/x`) wins;
+ *   - otherwise the client's active preview port (set on its navigation);
+ *   - `null` when neither is known (the SW then rejects with ws:error — no
+ *     silent escape to a real network socket; raw external WS is the Egress
+ *     Bridge, Stage 3.6).
+ */
+export function resolveWsPort(wsUrl: string, clientPort: number | null): number | null {
+  let explicit: number | null = null;
+  try {
+    explicit = Number(new URL(wsUrl).port) || null;
+  } catch {
+    explicit = null;
+  }
+  if (explicit !== null) return explicit;
+  return clientPort;
+}
+
+/**
  * Generate the service-worker source. It embeds the two routing functions
  * verbatim (their `.toString()`), so there is exactly one implementation shared
  * between the unit tests and the worker.
@@ -75,12 +104,14 @@ const PREVIEW_PREFIX = ${JSON.stringify(PREVIEW_PREFIX)};
 
 ${resolveFetchTarget.toString()}
 ${parsePortFromNavigation.toString()}
+${resolveWsPort.toString()}
 
 // The page transfers a MessagePort on activation; all runtime calls go over it.
 let runtimePort = null;
 let nextId = 1;
 const pending = new Map();           // request id → { onHead, onChunk, onEnd }
 const clientPort = new Map();        // clientId → active preview port
+const wsClients = new Map();         // ws socketId → the iframe Client that owns it
 
 self.addEventListener('install', (e) => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
@@ -89,15 +120,43 @@ self.addEventListener('message', (event) => {
   const data = event.data || {};
   if (data.type === 'fp:bind' && event.ports && event.ports[0]) {
     runtimePort = event.ports[0];
-    // The bridge streams each response back as head → chunk* → end (P14a).
     runtimePort.onmessage = (ev) => {
       const m = ev.data || {};
+      // WebSocket reply (P14b) from the page bridge → route to the iframe client.
+      if (typeof m.type === 'string' && m.type.indexOf('ws:') === 0) {
+        const client = wsClients.get(m.socketId);
+        if (client) client.postMessage(m);
+        if (m.type === 'ws:close' || m.type === 'ws:error') wsClients.delete(m.socketId);
+        return;
+      }
+      // HTTP response (P14a) streamed back as head → chunk* → end.
       const entry = pending.get(m.id);
       if (!entry) return;
       if (m.type === 'head') entry.onHead(m.res);
       else if (m.type === 'chunk') entry.onChunk(m.chunk);
       else if (m.type === 'end') { pending.delete(m.id); entry.onEnd(); }
     };
+    return;
+  }
+  // WebSocket frames (P14b) from a previewed iframe's window.WebSocket shim.
+  if (typeof data.type === 'string' && data.type.indexOf('ws:') === 0 && event.source) {
+    if (!runtimePort) return; // no bridge yet — the shim's open will time out
+    if (data.type === 'ws:open') {
+      const active = clientPort.has(event.source.id) ? clientPort.get(event.source.id) : null;
+      const port = resolveWsPort(data.url, active);
+      if (port === null) {
+        // No in-engine server to route to — fail loud, never open a real socket.
+        event.source.postMessage({ type: 'ws:error', socketId: data.socketId, message: 'FoundryNodeEngine: no preview port for WebSocket ' + data.url });
+        event.source.postMessage({ type: 'ws:close', socketId: data.socketId, code: 1006, reason: 'no route' });
+        return;
+      }
+      wsClients.set(data.socketId, event.source);
+      runtimePort.postMessage({ type: 'ws:open', socketId: data.socketId, port: port });
+    } else if (data.type === 'ws:send') {
+      runtimePort.postMessage({ type: 'ws:send', socketId: data.socketId, data: data.data });
+    } else if (data.type === 'ws:close') {
+      runtimePort.postMessage({ type: 'ws:close', socketId: data.socketId, code: data.code, reason: data.reason });
+    }
   }
 });
 

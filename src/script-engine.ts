@@ -35,7 +35,7 @@ import { ServerRegistry } from "./polyfills/net/server-registry";
 import { createHttp } from "./polyfills/http";
 import { createHttps } from "./polyfills/https";
 import { createNet } from "./polyfills/net";
-import { createWs } from "./polyfills/ws";
+import { createWs, type FoundryWs } from "./polyfills/ws";
 import { createChildProcess, type FoundryChildProcess } from "./polyfills/child_process";
 import { createWorkerThreads } from "./polyfills/worker_threads";
 import { Shell } from "./shell/shell";
@@ -282,6 +282,15 @@ export class ScriptEngine {
    *  requests to listening servers + enumerate live preview ports through it. */
   getServerRegistry(): ServerRegistry {
     return this.serverRegistry;
+  }
+
+  /** This engine's `ws` module (P6) — the WebSocket bridge (P14b,
+   *  `createWsBridge`) opens in-engine client sockets through it to relay a
+   *  previewed iframe's `window.WebSocket` to the app's `ws` server. It is the
+   *  SAME instance the app's `require('ws')` returns, so both share this
+   *  engine's ServerRegistry (the client finds the server). */
+  getWsModule(): FoundryWs {
+    return this.engineModules.get("ws") as FoundryWs;
   }
 
   /** This engine's ProcessManager (null when no `engineWorkerFactory` was given).
