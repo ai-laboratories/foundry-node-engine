@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — child_process</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
+      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 280px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
+      .stdout { color: #a8e6a3; } .stderr { color: #e68a8a; } .info { color: #7cf; } .dim { color: #567; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — child_process</h1>
+    <p>Spawns a real <code>node</code> sub-process in a Web Worker (over the shared VFS via SharedArrayBuffer) and streams its output back — just like <code>child_process.spawn</code> in Node.</p>
+    <div id="out"></div>
+
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker } from "/dist/browser.js";
+      const el = document.getElementById("out");
+      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+
+        // A spawned process runs the engine in a Web Worker; the factory builds
+        // that worker from the self-contained engine-worker bundle.
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+        });
+
+        fp.fs.writeFileSync(
+          "/app/child.js",
+          `const fs = require('fs');
+           console.log('hello from a spawned process, pid=' + process.pid);
+           console.log('2 + 2 =', 2 + 2);
+           fs.writeFileSync('/app/from-child.txt', 'written by the child at ' + Date.now());
+           process.exit(0);`,
+        );
+
+        log("$ node child.js   (spawned in a worker)", "info");
+        const proc = fp.spawn("node", ["child.js"]);
+        proc.on("output", (d) => log(String(d).replace(/\n$/, ""), "stdout"));
+        proc.on("error", (d) => log(String(d).replace(/\n$/, ""), "stderr"));
+        const code = await proc.completion;
+        log("\nchild exited with code " + code, "info");
+
+        // The child wrote to the SAME virtual filesystem (over the SAB bridge).
+        log("file the child wrote (read from the main thread):", "info");
+        log(fp.fs.readFileSync("/app/from-child.txt", "utf8"), "dim");
+      } catch (e) {
+        log("ERROR: " + (e && e.message), "stderr");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

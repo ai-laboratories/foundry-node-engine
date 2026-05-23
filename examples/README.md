@@ -20,14 +20,24 @@ browser** for the widest support (SAB + WebGL + service worker).
 
 ## The demos
 
-| Example | Shows |
-|---|---|
-| [basic](./basic/) | `boot()` → write files → `run()` a script → stream `output`/`error` events |
-| [terminal](./terminal/) | `createTerminal()` bound to xterm.js — a real shell (`ls`, `cat`, pipes, `node`) |
-| [npm-install](./npm-install/) | `fp.install(['…'])` from the real npm registry, then `require()` it |
-| [http-preview](./http-preview/) | run an HTTP server in the runtime → live **iframe preview** via the service worker |
-| [three-app](./three-app/) | `npm install three` → a spinning 3D cube rendered live in the preview (real WebGL/GPU) |
-| [snapshot-persistence](./snapshot-persistence/) | `snapshot()` / `save()` / `load()` — persist the workspace to IndexedDB across reloads |
+| Example | Shows | Verified |
+|---|---|---|
+| [basic](./basic/) | `boot()` → write files → `run()` a script → stream `output`/`error` events | ✅ headless |
+| [terminal](./terminal/) | `createTerminal()` bound to xterm.js — a real shell (`ls`, `cat`, pipes, `node`) | browser |
+| [custom-commands](./custom-commands/) | register your own shell command + use it in pipes/redirects | ✅ headless |
+| [npm-install](./npm-install/) | `fp.install(['…'])` from the real npm registry, then `require()` it | ✅ headless |
+| [express](./express/) | `npm install express` → run a real Express server → live preview | browser¹ |
+| [http-preview](./http-preview/) | run an HTTP server in the runtime → live **iframe preview** via the service worker | browser |
+| [three-app](./three-app/) | `npm install three` → an interactive 3D scene (drag/zoom) rendered live (real WebGL/GPU) | browser |
+| [child-process](./child-process/) | `fp.spawn('node', …)` — a real sub-process in a Web Worker over the shared VFS | browser² |
+| [worker-threads](./worker-threads/) | a real `worker_threads.Worker` exchanging messages | browser² |
+| [multi-boot](./multi-boot/) | several independent runtimes on one page, each with an isolated FS | ✅ headless |
+| [snapshot-persistence](./snapshot-persistence/) | `snapshot()` / `save()` / `load()` — persist the workspace to IndexedDB across reloads | ✅ headless |
+
+¹ The install + server + `fp.request()` are verified; the iframe needs a real browser (service worker).
+² The Web Worker loads cleanly + the mechanism is covered by the Node test suite; the SharedArrayBuffer
+  bridge can't complete under headless test harnesses (virtual-time freezes `Atomics.waitAsync`), so
+  **open these in a real browser tab**.
 
 ## The recommended pattern (how real apps + AI should build)
 

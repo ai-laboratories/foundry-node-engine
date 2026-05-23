@@ -47,7 +47,11 @@ export default defineConfig([
     external: [/^node:/, "esbuild-wasm"],
   },
   {
-    entry: { browser: "src/index.ts" }, // → dist/browser.js
+    entry: {
+      browser: "src/index.ts", // → dist/browser.js (the SDK + everything)
+      "engine-worker": "src/threading/engine-worker.ts", // → child_process.spawn('node') workers
+      "worker-thread": "src/threading/worker-thread-entry.ts", // → worker_threads.Worker
+    },
     format: ["esm"],
     target: "es2022",
     platform: "browser",
@@ -55,6 +59,9 @@ export default defineConfig([
     clean: false, // don't wipe the library build above
     sourcemap: true,
     treeshake: true,
+    // Each entry must be SELF-CONTAINED: the worker entries are loaded as blob
+    // workers, which can't resolve a relative `./chunk-*.js` split file.
+    splitting: false,
     external: [/^node:/, "esbuild-wasm"], // node: branches are Node-only; esbuild-wasm is lazy
     noExternal: NPM_DEPS, // inline every dependency for direct-in-browser use
     // The bundled crypto deps (create-hash/cipher-base/…) require Node's

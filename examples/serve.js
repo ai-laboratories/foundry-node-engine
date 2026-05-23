@@ -31,7 +31,19 @@ const TYPES = {
 };
 
 // A tiny landing page listing the examples.
-const EXAMPLES = ["basic", "terminal", "npm-install", "http-preview", "three-app", "snapshot-persistence"];
+const EXAMPLES = [
+  "basic",
+  "terminal",
+  "custom-commands",
+  "npm-install",
+  "express",
+  "http-preview",
+  "three-app",
+  "child-process",
+  "worker-threads",
+  "multi-boot",
+  "snapshot-persistence",
+];
 const INDEX = `<!doctype html><meta charset="utf-8"><title>FoundryNodeEngine examples</title>
 <body style="font-family:monospace;background:#10131a;color:#dfe;padding:32px">
 <h1 style="color:#fff">FoundryNodeEngine — examples</h1>
