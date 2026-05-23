@@ -97,6 +97,20 @@ export function createNapiHost(vol: MemoryVolume, stdout: (s: string) => void, s
 
   let nextThreadId = 1;
   const threads = new Map<number, { terminate(): Promise<void> }>();
+  // Observable lifecycle (join semantics): `onThreadExit` fires per thread exit;
+  // `whenThreadsIdle` resolves once every spawned thread has finished. Real
+  // worker-pool ergonomics (a host can await all napi async work draining) that
+  // WebContainer doesn't expose.
+  const exitListeners = new Set<(threadId: number) => void>();
+  let idleWaiters: Array<() => void> = [];
+  function notifyThreadExit(threadId: number): void {
+    for (const cb of exitListeners) cb(threadId);
+    if (threads.size === 0) {
+      const waiters = idleWaiters;
+      idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
+  }
 
   // Spawn a worker that re-instantiates `module` against the SHARED `memory`
   // and runs `wasi_thread_start(threadId, startArg)`. Returns the thread id
@@ -123,6 +137,7 @@ export function createNapiHost(vol: MemoryVolume, stdout: (s: string) => void, s
       if ((m as { type?: string })?.type === "thread-exit") {
         void worker.terminate();
         threads.delete(threadId);
+        notifyThreadExit(threadId);
       }
     });
     return threadId;
@@ -132,9 +147,25 @@ export function createNapiHost(vol: MemoryVolume, stdout: (s: string) => void, s
   function disposeThreads(): void {
     for (const t of threads.values()) void t.terminate();
     threads.clear();
+    if (idleWaiters.length) {
+      const waiters = idleWaiters;
+      idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
   }
 
-  return { instantiateNapiModule, disposeThreads, _threadCount: () => threads.size };
+  return {
+    instantiateNapiModule,
+    disposeThreads,
+    _threadCount: () => threads.size,
+    /** Subscribe to per-thread exits; returns an unsubscribe fn. */
+    onThreadExit: (cb: (threadId: number) => void): (() => void) => {
+      exitListeners.add(cb);
+      return () => exitListeners.delete(cb);
+    },
+    /** Resolves once no spawned threads remain (join). Immediate if already idle. */
+    whenThreadsIdle: (): Promise<void> => (threads.size === 0 ? Promise.resolve() : new Promise<void>((resolve) => idleWaiters.push(resolve))),
+  };
 }
 
 // The thread worker: re-instantiate the module against the shared memory and

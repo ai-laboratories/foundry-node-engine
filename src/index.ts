@@ -91,6 +91,7 @@ export {
   SyncChannelController,
   serveSyncChannel,
   serveSyncChannelAsync,
+  DEFAULT_SPIN,
 } from "./threading/sync-channel";
 export type { SyncChannelHandle } from "./threading/sync-channel";
 
@@ -132,6 +133,9 @@ export { createNapiHost } from "./polyfills/napi-wasm";
 export type { NapiInstance, FoundryNapiHost } from "./polyfills/napi-wasm";
 export { WasmCache, globalWasmCache } from "./helpers/wasm-cache";
 export { default as esbuild } from "./polyfills/esbuild";
+// P14c — Rollup's `parseAst` over acorn (native-free), so Vite's dev server
+// parses modules without Rollup's missing wasm32 native binding.
+export { parseAst as rollupParseAst, parseAstAsync as rollupParseAstAsync } from "./polyfills/rollup-parse-ast";
 export { diagnostics_channel, v8 } from "./polyfills/system-stubs";
 
 // P9 — the shell core (parser + interpreter + builtins + completions).

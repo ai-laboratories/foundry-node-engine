@@ -15,7 +15,7 @@ import type { MemoryVolume } from "../memory-volume";
 import * as posixPath from "../polyfills/path";
 import { parse } from "./shell-parser";
 import type { Script, AndOrList, Pipeline, Command, SimpleCommand, Word, Redirect, ShellResult, ShellContext, CommandHandler } from "./shell-types";
-import { ok } from "./shell-types";
+import { ok, syncAsyncError } from "./shell-types";
 import { BUILTINS, BUILTIN_NAMES, ShellExit, type BuiltinContext } from "./shell-builtins";
 
 export interface ShellState {
@@ -76,10 +76,13 @@ export class Interpreter {
   // throw loudly (CR7). The async child_process.exec/spawn handle it meanwhile.
   private assertSync(value: ShellResult | Promise<ShellResult>, what: string): ShellResult {
     if (value !== null && typeof value === "object" && typeof (value as { then?: unknown }).then === "function") {
-      throw Object.assign(
-        new Error(`execSync: '${what}' needs the SAB sync-channel (synchronous cross-thread exec via the runtime's worker mode — P14); not runnable synchronously on this thread. Use child_process.exec/spawn meanwhile.`),
-        { code: "ERR_SYNC_ASYNC" },
-      );
+      // The command turned out async (despite `ctx.sync`). It may have already
+      // started I/O (a network fetch) before its first await; we can't await its
+      // result here, so swallow the now-orphaned promise's eventual rejection —
+      // otherwise it surfaces as an UNHANDLED rejection that intermittently fails
+      // the process (the floating-rejection flake). Then throw loudly.
+      void (value as Promise<unknown>).catch(() => {});
+      throw syncAsyncError(what);
     }
     return value as ShellResult;
   }
@@ -134,7 +137,7 @@ export class Interpreter {
     const name = nameParts[0];
     const args = [...nameParts.slice(1), ...argv];
     const input = this.applyInputRedirectsSync(cmd.redirects, stdin);
-    const ctx = this.makeContext({ ...this.state.env, ...assignEnv }, input);
+    const ctx = this.makeContext({ ...this.state.env, ...assignEnv }, input, true); // sync path
     const handler = BUILTINS[name] ?? this.lookup(name);
     const result = handler
       ? this.assertSync(handler(args, ctx), name)
@@ -463,12 +466,13 @@ export class Interpreter {
   }
 
   // Build the ShellContext handed to a command handler.
-  private makeContext(env: Record<string, string>, stdin: string): BuiltinContext {
+  private makeContext(env: Record<string, string>, stdin: string, sync = false): BuiltinContext {
     const self = this;
     return {
       cwd: this.state.cwd,
       env,
       stdin,
+      sync, // tier-1 single-thread? async commands fail fast (no orphaned I/O)
       vol: this.vol,
       aliases: this.state.aliases,
       readFile: (p) => self.vol.readFileSync(self.resolve(p)),

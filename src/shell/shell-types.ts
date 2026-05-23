@@ -81,10 +81,30 @@ export interface ShellContext {
   // mkdir+rm). Builtins use the abstracted helpers above; external commands
   // (P10: ls/find/git/…) operate on the volume through this.
   vol: MemoryVolume;
+  // True when this command is being run via `execSync` (tier-1, single-thread).
+  // An inherently-async command (git clone/fetch/pull/push, npm install/run)
+  // must then FAIL FAST with `syncAsyncError` — BEFORE starting any I/O — rather
+  // than kick off a network fetch whose promise is then discarded (which would
+  // leak an unhandled rejection). Undefined/false on the async `exec` path.
+  sync?: boolean;
 }
 
 /** A command implementation (builtin or external like git/npm — registered in P10). */
 export type CommandHandler = (args: string[], ctx: ShellContext) => Promise<ShellResult> | ShellResult;
+
+/** The error a command/`execSync` throws when an async command is hit on the
+ *  single-thread sync path (tier-1). One definition shared by the interpreter's
+ *  `assertSync` guard and the commands that fail fast (git/pkg) so the message +
+ *  `ERR_SYNC_ASYNC` code never drift. The message names the SAB sync-channel
+ *  (tier-2, worker mode) as the way to run it synchronously. */
+export function syncAsyncError(what: string): Error {
+  return Object.assign(
+    new Error(
+      `execSync: '${what}' needs the SAB sync-channel (synchronous cross-thread exec via the runtime's worker mode — P14); not runnable synchronously on this thread. Use child_process.exec/spawn meanwhile.`,
+    ),
+    { code: "ERR_SYNC_ASYNC" },
+  );
+}
 
 export const ok = (stdout = "", exitCode = 0, stderr = ""): ShellResult => ({ stdout, stderr, exitCode });
 export const fail = (stderr: string, exitCode = 1): ShellResult => ({ stdout: "", stderr, exitCode });

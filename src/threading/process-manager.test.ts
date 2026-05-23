@@ -14,6 +14,7 @@ import { buildSync } from "esbuild";
 import { MemoryVolume } from "@/memory-volume";
 import { createInlineWorker } from "@/threading/inline-worker";
 import { ProcessManager, type EngineWorkerFactory } from "@/threading/process-manager";
+import { waitFor } from "@/testing/wait-for";
 
 // Bundle the engine-worker once for the whole suite.
 let engineWorkerSource = "";
@@ -96,8 +97,9 @@ describe("ProcessManager spawn (real engine in a worker)", () => {
     const vol = new MemoryVolume();
     // A program that would otherwise hang on a timer.
     const { proc } = collect(vol, "/app/loop.js", `setInterval(() => {}, 1000);`);
-    // Give it a tick to boot, then kill.
-    await new Promise((r) => setTimeout(r, 50));
+    // Wait until the worker has actually booted (state → "running" on first
+    // message) instead of guessing with a fixed sleep, then kill.
+    await waitFor(() => proc.state === "running", { message: "process never reached running state" });
     proc.kill();
     expect(await proc.completion).toBe(137);
   });

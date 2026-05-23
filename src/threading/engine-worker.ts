@@ -34,6 +34,25 @@ let vfsHandle: SyncChannelHandle | null = null;
 let execHandle: SyncChannelHandle | undefined;
 let exited = false;
 
+// Pristine `globalThis` keys captured BEFORE any task runs. When the warm pool
+// reuses this realm for a new process, user code from the previous task may have
+// added globals (`globalThis.foo = …`); a real OS process has its own globals,
+// so we prune back to this baseline between tasks to preserve process isolation.
+// (A fresh ScriptEngine per task already isolates module cache / server registry
+// / process — globalThis is the one piece of realm state shared across reuse.)
+const BASELINE_GLOBALS = new Set(Object.getOwnPropertyNames(globalThis));
+function resetGlobals(): void {
+  for (const key of Object.getOwnPropertyNames(globalThis)) {
+    if (!BASELINE_GLOBALS.has(key)) {
+      try {
+        delete (globalThis as Record<string, unknown>)[key];
+      } catch {
+        /* non-configurable (engine-owned) — leave it */
+      }
+    }
+  }
+}
+
 function exit(code: number): void {
   if (exited) return;
   exited = true;
@@ -45,6 +64,9 @@ function start(config: SpawnConfig): void {
     post({ type: "error", message: "engine-worker started before VFS init" });
     return;
   }
+  // Restore a pristine global scope (drops any globals the PREVIOUS pooled task
+  // leaked) so each process sees its own clean `globalThis`.
+  resetGlobals();
   // VfsClient proxies sync file ops to the main thread's volume.
   const vol = new VfsClient(vfsHandle) as unknown as MemoryVolume;
   const engine = new ScriptEngine(vol, {
@@ -87,6 +109,11 @@ function start(config: SpawnConfig): void {
 function onMessage(raw: unknown): void {
   const m = raw as { __fpInit?: WorkerInit } & MainToWorker;
   if (m && m.__fpInit) {
+    // A fresh __fpInit (re)initialises this realm for a NEW task — this is what
+    // lets the warm worker pool reuse a realm. Reset the per-task state
+    // (`exited`) + take the new channels; `start` then builds a brand-new
+    // ScriptEngine, so no engine state crosses tasks.
+    exited = false;
     vfsHandle = m.__fpInit.vfsChannel;
     execHandle = m.__fpInit.execChannel;
     post({ type: "ready" });

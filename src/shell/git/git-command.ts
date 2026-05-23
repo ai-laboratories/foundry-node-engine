@@ -9,7 +9,7 @@
  * Network needs `deps.fetchImpl`; everything else is pure VFS.
  */
 
-import { type CommandHandler, type ShellContext, type ShellResult, ok, fail } from "../shell-types";
+import { type CommandHandler, type ShellContext, type ShellResult, ok, fail, syncAsyncError } from "../shell-types";
 import type { CommandDeps } from "../commands/deps";
 import { GitRepo } from "./repo";
 import { resolveFetch } from "../../helpers/fetch";
@@ -471,6 +471,13 @@ export function makeGit(deps: CommandDeps): CommandHandler {
   return (args, ctx) => {
     const [sub, ...rest] = args;
     if (!sub) return fail("usage: git <command> [<args>]\n", 1);
+
+    // On the tier-1 sync path (`execSync`), the network verbs can't be awaited —
+    // fail fast BEFORE touching the transport, so no orphaned fetch is started
+    // (a discarded fetch promise would leak an unhandled rejection — CR7).
+    if (ctx.sync && (sub === "clone" || sub === "fetch" || sub === "pull" || sub === "push")) {
+      throw syncAsyncError(`git ${sub}`);
+    }
 
     // init/clone don't need an existing repo.
     if (sub === "init") return gitInit(rest, ctx);

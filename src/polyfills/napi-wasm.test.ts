@@ -8,6 +8,7 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { MemoryVolume } from "@/memory-volume";
 import { createNapiHost } from "@/polyfills/napi-wasm";
+import { waitFor } from "@/testing/wait-for";
 
 // (module (memory (export "memory") 1) (func (export "_start")))
 const SIMPLE_WASM = new Uint8Array([
@@ -65,8 +66,11 @@ describe("napi-wasm host", () => {
     const h = host();
     const napi = await h.instantiateNapiModule(SPAWN_WASM, { initialPages: 1, maximumPages: 1 });
     napi.start(); // _start → wasi_thread_spawn(0) → host spawns a worker
-    expect(h._threadCount()).toBe(1); // worker live immediately after spawn
-    await new Promise((r) => setTimeout(r, 100));
+    expect(h._threadCount()).toBe(1); // worker live immediately after spawn (sync)
+    // Deterministically wait for the worker's real round-trip (boot → run → post
+    // thread-exit → main-thread delete) instead of a fixed sleep that races a
+    // CPU-saturated suite — resolves the instant the count drains to 0.
+    await waitFor(() => h._threadCount() === 0, { message: "spawned thread never posted thread-exit" });
     expect(h._threadCount()).toBe(0); // worker ran + posted thread-exit
     h.disposeThreads();
   });

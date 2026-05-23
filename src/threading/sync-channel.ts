@@ -65,14 +65,38 @@ function readPayload(handle: SyncChannelHandle, len: number): Uint8Array {
 }
 
 /**
+ * Default controller spin budget — how many times to busy-check `RES_SEQ`
+ * before falling back to the blocking `Atomics.wait` futex (see `request`).
+ * ~256 tight loads ≈ a few microseconds; long enough to catch a fast in-memory
+ * response (a VFS read served on a truly-parallel server thread), short enough
+ * that a slow response wastes negligible CPU before the futex sleep.
+ */
+export const DEFAULT_SPIN = 256;
+
+/**
  * Controller side. Lives on the thread that needs a synchronous answer. Call
- * `request(bytes)`; it blocks (via `Atomics.wait`) until the worker responds.
+ * `request(bytes)`; it returns the worker's response bytes synchronously.
+ *
+ * ADAPTIVE SPIN-THEN-BLOCK (latency fast path): the server runs on a *different*
+ * thread (the main thread, via `serveSyncChannelAsync`'s `Atomics.waitAsync`),
+ * so for a fast handler the answer can land within microseconds of `notify`.
+ * `Atomics.wait` always pays a futex syscall (sleep + wake) even then. So we
+ * first **spin** (busy-load `RES_SEQ`) for a bounded budget — catching a fast
+ * response with zero syscalls — and only `Atomics.wait` (sleep) if it's still
+ * pending. This is the classic spinlock-before-futex; it cuts the per-op
+ * cross-thread latency for the common fast case (VFS reads) without burning CPU
+ * when the server is genuinely slow (e.g. `execSync('npm install')`).
  */
 export class SyncChannelController {
   private ctrl: Int32Array;
   private lastRes = 0;
-  constructor(private handle: SyncChannelHandle) {
+  private spin: number;
+  constructor(
+    private handle: SyncChannelHandle,
+    opts: { spin?: number } = {},
+  ) {
     this.ctrl = new Int32Array(handle.control);
+    this.spin = opts.spin ?? DEFAULT_SPIN;
   }
 
   /** Send a request and synchronously return the worker's response bytes.
@@ -81,14 +105,18 @@ export class SyncChannelController {
     writePayload(this.handle, bytes);
     Atomics.store(this.ctrl, LEN, bytes.length);
     Atomics.store(this.ctrl, STATUS, STATUS_OK);
-    const seq = Atomics.add(this.ctrl, REQ_SEQ, 1) + 1;
+    Atomics.add(this.ctrl, REQ_SEQ, 1);
     Atomics.notify(this.ctrl, REQ_SEQ);
-    // Block until the worker bumps RES_SEQ past what we last saw.
+    // Fast path: spin-check for a response already produced by the parallel
+    // server thread, skipping the futex entirely when it's ready quickly.
+    for (let i = 0; i < this.spin && Atomics.load(this.ctrl, RES_SEQ) === this.lastRes; i++) {
+      /* busy-wait — intentionally empty */
+    }
+    // Slow path: sleep on the futex until the server bumps RES_SEQ.
     while (Atomics.load(this.ctrl, RES_SEQ) === this.lastRes) {
       Atomics.wait(this.ctrl, RES_SEQ, this.lastRes);
     }
     this.lastRes = Atomics.load(this.ctrl, RES_SEQ);
-    void seq;
     const len = Atomics.load(this.ctrl, LEN);
     const payload = readPayload(this.handle, len);
     if (Atomics.load(this.ctrl, STATUS) === STATUS_ERR) {

@@ -14,7 +14,7 @@
  */
 
 import * as posixPath from "../../polyfills/path";
-import { type CommandHandler, type ShellContext, type ShellResult, ok, fail } from "../shell-types";
+import { type CommandHandler, type ShellContext, type ShellResult, ok, fail, syncAsyncError } from "../shell-types";
 import type { CommandDeps } from "./deps";
 
 const FRONTENDS = ["npm", "pnpm", "yarn", "bun"] as const;
@@ -98,6 +98,12 @@ export function makePackageManager(name: Frontend, deps: CommandDeps): CommandHa
 
     if (verb === "--version" || verb === "-v") return ok(VERSIONS[name] + "\n");
     if (verb === undefined) return ok(`${name} <command>\n`);
+
+    // Tier-1 sync path: install (network) + run (nested async shell) can't be
+    // awaited here — fail fast before starting work, so no orphaned promise.
+    if (ctx.sync && (installVerbs.has(verb) || isRunVerb(verb))) {
+      throw syncAsyncError(`${name} ${verb}`);
+    }
 
     if (verb === "init") return initPkg(ctx);
     if (verb === "ls" || verb === "list") {

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — Vite + React (HMR)</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 10px; }
+      .note { background: #1a1530; border: 1px solid #5a3; border-left: 3px solid #fc6; border-radius: 6px; padding: 10px 12px; font-size: 12.5px; color: #fd9; margin-bottom: 14px; }
+      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; }
+      iframe { width: 100%; height: 440px; border: 1px solid #283; border-radius: 8px; background: #fff; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — Vite + React dev server with HMR (P14c)</h1>
+    <p>Installs Vite 5 + <code>@vitejs/plugin-react</code> in-tab (real npm install), then boots Vite's dev server via <code>fp.run</code> and previews it. Editing <code>src/App.jsx</code> should hot-swap over the WebSocket bridge.</p>
+    <div class="note">
+      ⚠ <b>EXPERIMENTAL — live-iteration harness.</b> Vite installs through FNE and the
+      Rollup-native parser wall is removed (FNE's acorn-backed <code>rollup/parseAst</code>, P14c),
+      but a full real-browser Vite dev boot is still being brought up (Vite's bundled internals hit further
+      Node-compat edges). This page surfaces the exact current error in the debug panel below so it can be
+      driven forward. See <code>docs/vibecode-studio/P14c-hmr-and-framework-dev-servers-report.md</code>
+      for the current boot status + the verified HMR mechanism (<code>examples/hmr</code>) it rides on.
+    </div>
+    <div id="status">starting…</div>
+    <iframe id="preview" title="preview"></iframe>
+
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import {
+        FoundryNodeEngine,
+        proxyForRegistry,
+        createProxyBridge,
+        createWsBridge,
+        previewUrl,
+      } from "/dist/browser.js";
+      import { loadFiles } from "../lib/seed.js";
+      const status = (t) => (document.getElementById("status").textContent = t);
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
+
+        const files = await loadFiles("./app/", {
+          "/app/package.json": "package.json",
+          "/app/vite.config.js": "vite.config.js",
+          "/app/index.html": "index.html",
+          "/app/dev.js": "dev.js",
+          "/app/src/main.jsx": "src/main.jsx",
+          "/app/src/App.jsx": "src/App.jsx",
+        });
+        const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files, workdir: "/app" });
+
+        // Both bridges on one MessagePort: HTTP (proxy) + WebSocket (Vite HMR).
+        const proxyBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
+        const wsBridge = createWsBridge(fp.getEngine().getWsModule());
+        const reg = await navigator.serviceWorker.ready;
+        const channel = new MessageChannel();
+        const post = (msg) => channel.port1.postMessage(msg);
+        channel.port1.onmessage = (e) => {
+          const d = e.data || {};
+          if (typeof d.type === "string" && d.type.indexOf("ws:") === 0) wsBridge(d, post);
+          else proxyBridge(d, post);
+        };
+        reg.active.postMessage({ type: "fp:bind" }, [channel.port2]);
+
+        status("installing vite + @vitejs/plugin-react… (heavy; watch the debug panel)");
+        await fp.install(["vite@5.4.19", "@vitejs/plugin-react@4.3.4", "react@18.3.1", "react-dom@18.3.1"]);
+
+        fp.on("server-ready", (port) => {
+          if (port === 5173) {
+            document.getElementById("preview").src = previewUrl(5173, "/");
+            status("vite dev server ready on :5173 — edit app/src/App.jsx to test HMR");
+          }
+        });
+        status("booting vite dev server…");
+        fp.run("/app/dev.js");
+      } catch (e) {
+        status("ERROR: " + (e && e.message));
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

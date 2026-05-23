@@ -19,7 +19,11 @@ const IS_NODE =
 
 export interface InlineWorkerHandle {
   postMessage(msg: unknown): void;
+  /** Set the message handler. REPLACES any previous one (single handler), so a
+   *  pooled realm can be safely re-wired for each new task without listeners
+   *  accumulating across reuses (worker-pool.ts). */
   onMessage(cb: (msg: unknown) => void): void;
+  /** Set the error handler (replaces the previous one). */
   onError(cb: (err: Error) => void): void;
   /** Fires when the worker exits with a code (Node `worker.on('exit')`). The
    *  browser Worker has no exit event, so this never fires there. */
@@ -48,26 +52,38 @@ const __onMessage = (cb) => { __msgCb = cb; };
 /** Spawn an inline worker from `source` (which should begin with
  *  `WORKER_BOOTSTRAP`). `initData` is posted as the first message. */
 export function createInlineWorker(source: string, initData?: unknown): InlineWorkerHandle {
+  // A single underlying listener dispatches to the CURRENT handler, so
+  // `onMessage`/`onError` replace (not stack) — safe across pool reuse.
   if (IS_NODE) {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { Worker } = require("node:worker_threads") as typeof import("node:worker_threads");
     const w = new Worker(source, { eval: true });
+    let onMsg: ((m: unknown) => void) | null = null;
+    let onErr: ((e: Error) => void) | null = null;
+    let onExt: ((code: number) => void) | null = null;
+    w.on("message", (m) => onMsg?.(m));
+    w.on("error", (e) => onErr?.(e));
+    w.on("exit", (c) => onExt?.(c));
     if (initData !== undefined) w.postMessage({ __fpInit: initData });
     return {
       postMessage: (m) => w.postMessage(m),
-      onMessage: (cb) => void w.on("message", cb),
-      onError: (cb) => void w.on("error", cb),
-      onExit: (cb) => void w.on("exit", cb),
+      onMessage: (cb) => void (onMsg = cb),
+      onError: (cb) => void (onErr = cb),
+      onExit: (cb) => void (onExt = cb),
       terminate: () => w.terminate().then(() => undefined),
     };
   }
   const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
   const w = new Worker(url, { type: "module" });
+  let onMsg: ((m: unknown) => void) | null = null;
+  let onErr: ((e: Error) => void) | null = null;
+  w.addEventListener("message", (e) => onMsg?.((e as MessageEvent).data));
+  w.addEventListener("error", (e) => onErr?.(new Error((e as ErrorEvent).message)));
   if (initData !== undefined) w.postMessage({ __fpInit: initData });
   return {
     postMessage: (m) => w.postMessage(m),
-    onMessage: (cb) => w.addEventListener("message", (e) => cb((e as MessageEvent).data)),
-    onError: (cb) => w.addEventListener("error", (e) => cb(new Error((e as ErrorEvent).message))),
+    onMessage: (cb) => void (onMsg = cb),
+    onError: (cb) => void (onErr = cb),
     onExit: () => {}, // browser Worker has no exit event
     terminate: () => {
       w.terminate();

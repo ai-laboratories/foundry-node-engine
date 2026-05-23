@@ -37,6 +37,7 @@ import replPolyfill from "./repl";
 import { cluster, inspector, domain, diagnostics_channel, v8, trace_events, sea, quic, test, sqlite } from "./system-stubs";
 import esbuildPolyfill from "./esbuild";
 import rollupPolyfill from "./rollup";
+import rollupParseAstPolyfill from "./rollup-parse-ast";
 import lightningcssPolyfill from "./lightningcss";
 
 let registered = false;
@@ -109,6 +110,10 @@ export function registerBuiltins(): void {
   // P8 — bundler adapters the in-runtime build tooling uses.
   registerCoreModule("esbuild", esbuildPolyfill);
   registerCoreModule("rollup", rollupPolyfill);
+  // Vite's dev server imports parseAst/parseAstAsync from this subpath; ours is
+  // acorn-backed (ESTree parity) so the installed Rollup's NATIVE parser never
+  // loads (no wasm32 binding exists) — see rollup-parse-ast.ts (P14c).
+  registerCoreModule("rollup/parseAst", rollupParseAstPolyfill);
   registerCoreModule("lightningcss", lightningcssPolyfill);
 }
 

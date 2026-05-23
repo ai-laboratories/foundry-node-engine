@@ -25,6 +25,10 @@ export class ProcessHandle extends EventEmitter {
   readonly pid: number;
   state: ProcessState = "starting";
   exitCode: number | null = null;
+  /** True once `kill()` was called — tells ProcessManager to DISCARD the realm
+   *  (terminate it) rather than return it to the warm pool, since a killed
+   *  worker may be mid-execution in an unknown state. */
+  killed = false;
   // Resolves with the exit code once the process finishes.
   readonly completion: Promise<number>;
   // WebContainer-parity streaming surface (merged stdout+stderr / stdin).
@@ -87,7 +91,9 @@ export class ProcessHandle extends EventEmitter {
     this.state = "exited";
     this.exitCode = code;
     this.stop?.(); // tear down the VFS server
-    void this.worker?.terminate();
+    // The realm itself is NOT terminated here — ProcessManager decides whether
+    // to return it to the warm pool (clean exit) or discard it (killed/errored),
+    // via the `exit` event + the `killed` flag below.
     if (!this.outputClosed) {
       this.outputClosed = true;
       this.outputController.close();
@@ -101,8 +107,10 @@ export class ProcessHandle extends EventEmitter {
     this.worker?.postMessage({ type: "stdin", data });
   }
 
-  /** Terminate the process (SIGKILL-equivalent). */
+  /** Terminate the process (SIGKILL-equivalent). Flags the realm for discard so
+   *  the pool never reuses a half-run worker. */
   kill(_signal = "SIGTERM"): void {
+    this.killed = true;
     this.markExited(137); // 128 + SIGKILL(9)
   }
 }

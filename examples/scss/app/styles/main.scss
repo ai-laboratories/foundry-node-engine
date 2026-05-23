@@ -1,0 +1,31 @@
+// Real SCSS: @use a partial, variables, nesting, a mixin, arithmetic.
+@use './vars';
+
+@mixin pill($pad) {
+  display: inline-block;
+  padding: $pad ($pad * 2);
+  border-radius: 999px;
+}
+
+body { background: vars.$bg; font-family: ui-monospace, monospace; color: #dfe; padding: 28px; }
+
+.card {
+  background: #121722;
+  border: 1px solid #243;
+  border-radius: vars.$radius;
+  padding: 22px;
+  max-width: 560px;
+
+  h2 { color: vars.$brand; font-size: 17px; }
+  .muted { color: #8aa; font-size: 13px; margin: 8px 0 16px; }
+  code { color: vars.$brand; }
+
+  .btn {
+    @include pill(8px);
+    background: vars.$brand;
+    color: vars.$bg;
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+  }
+}

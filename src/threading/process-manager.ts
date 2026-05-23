@@ -39,13 +39,53 @@ export class ProcessManager {
   // engine sets this to its own shell after construction). Without it, a worker's
   // `execSync` of an async command throws ERR_SYNC_ASYNC (loud) — no change.
   private execHost: AsyncExecShell | null = null;
+  // Observable lifecycle (join semantics): `onProcessExit` fires per process
+  // exit; `whenIdle` resolves once no process is running. Real worker-pool
+  // ergonomics WebContainer doesn't expose (await all spawned work draining).
+  private exitListeners = new Set<(pid: number, code: number) => void>();
+  private idleWaiters: Array<() => void> = [];
 
   constructor(
     private vol: MemoryVolume,
-    private createEngineWorker: EngineWorkerFactory,
-    opts: { maxConcurrent?: number } = {},
+    createEngineWorker: EngineWorkerFactory,
+    opts: { maxConcurrent?: number; prewarm?: number } = {},
   ) {
-    this.pool = new WorkerPool(opts.maxConcurrent ?? 8);
+    // The pool reuses booted worker realms (warm spawn skips the ~30 ms realm
+    // boot) and caps concurrency at `maxConcurrent`.
+    this.pool = new WorkerPool(createEngineWorker, opts.maxConcurrent ?? 8);
+    if (opts.prewarm) this.pool.prewarm(opts.prewarm);
+  }
+
+  /** Pre-boot `n` idle worker realms so the first `n` spawns are instant. */
+  prewarm(n: number): void {
+    this.pool.prewarm(n);
+  }
+
+  /** Pool stats (idle/busy realms) — for diagnostics + tests. */
+  get poolStats(): { size: number; idle: number; busy: number } {
+    return { size: this.pool.size, idle: this.pool.idleCount, busy: this.pool.busyCount };
+  }
+
+  /** Subscribe to process exits (pid + code); returns an unsubscribe fn. */
+  onProcessExit(cb: (pid: number, code: number) => void): () => void {
+    this.exitListeners.add(cb);
+    return () => this.exitListeners.delete(cb);
+  }
+
+  /** Resolves once no process is running (join). Immediate if already idle. */
+  whenIdle(): Promise<void> {
+    if (this.processes.size === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  // Fire exit listeners + drain idle-waiters when the table empties.
+  private notifyExit(pid: number, code: number): void {
+    for (const cb of this.exitListeners) cb(pid, code);
+    if (this.processes.size === 0) {
+      const waiters = this.idleWaiters;
+      this.idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
   }
 
   /** Wire the async shell that serves spawned workers' tier-2 `execSync`. Set
@@ -54,16 +94,13 @@ export class ProcessManager {
     this.execHost = shell;
   }
 
-  /** Spawn `command args` as a process. Returns the handle synchronously; the
-   *  worker boots asynchronously (pool-gated) and events fire once it's up. */
+  /** Spawn `command args` as a process. Returns the handle synchronously; a
+   *  (warm or fresh) worker realm is acquired asynchronously and events fire
+   *  once it's up. */
   spawn(command: string, args: string[] = [], opts: SpawnOptions = {}): ProcessHandle {
     const pid = this.nextPid++;
     const handle = new ProcessHandle(pid);
     this.processes.set(pid, handle);
-    handle.once("exit", () => {
-      this.processes.delete(pid);
-      this.pool.release();
-    });
 
     const config: SpawnConfig = {
       command,
@@ -72,20 +109,22 @@ export class ProcessManager {
       env: opts.env ?? {},
     };
 
-    // Gate on the pool, then boot the worker + VFS bridge.
-    void this.pool.acquire().then(() => {
+    // Acquire a realm (reuses an idle one if available), then boot.
+    void this.pool.acquire().then((worker) => {
       if (handle.state === "exited") {
-        // Killed before it got a slot — give the slot back.
-        this.pool.release();
+        // Killed before it got a realm — the realm is clean + unused, so return
+        // it to the pool (not discard), and finish the process bookkeeping.
+        this.pool.release(worker);
+        this.finishProcess(pid, handle.exitCode ?? 137);
         return;
       }
-      this.boot(handle, config);
+      this.boot(handle, config, worker);
     });
 
     return handle;
   }
 
-  private boot(handle: ProcessHandle, config: SpawnConfig): void {
+  private boot(handle: ProcessHandle, config: SpawnConfig, worker: InlineWorkerHandle): void {
     // Per-process VFS sync-channel: worker is the controller, this thread the
     // (async) server against the real volume.
     const vfsChannel = createSyncChannel();
@@ -99,7 +138,10 @@ export class ProcessManager {
       stopExec?.();
     };
 
-    const worker = this.createEngineWorker();
+    // A worker that errors is in an unknown state → discard it (don't reuse).
+    let broken = false;
+    // onMessage/onError REPLACE the previous task's handlers (single-handler
+    // inline worker), so reusing a pooled realm never stacks listeners.
     worker.onMessage((raw) => {
       const msg = raw as { type: string };
       if (msg.type === "ready") {
@@ -109,13 +151,29 @@ export class ProcessManager {
       handle.handleMessage(msg as Parameters<ProcessHandle["handleMessage"]>[0]);
     });
     worker.onError((err) => {
+      broken = true;
       handle.handleMessage({ type: "stderr", data: String(err.stack ?? err.message) });
       handle.handleMessage({ type: "exit", code: 1 });
     });
 
     handle.attach(worker, stopServers);
+    // On exit, return the realm to the pool for reuse — unless it was killed or
+    // errored (then discard + terminate, since its state is unknown).
+    handle.once("exit", () => {
+      if (broken || handle.killed) this.pool.discard(worker);
+      else this.pool.release(worker);
+      this.finishProcess(handle.pid, handle.exitCode ?? 0);
+    });
+
     // Hand the worker its channels; it replies "ready", then we send "start".
     worker.postMessage({ __fpInit: { vfsChannel, execChannel } });
+  }
+
+  // Remove from the table + fire lifecycle once (idempotent per pid).
+  private finishProcess(pid: number, code: number): void {
+    if (!this.processes.has(pid)) return;
+    this.processes.delete(pid);
+    this.notifyExit(pid, code);
   }
 
   /** Currently-running process handles. */
@@ -123,8 +181,11 @@ export class ProcessManager {
     return [...this.processes.values()];
   }
 
-  /** Kill every running process (used on teardown / org suspend). */
+  /** Kill every running process AND terminate the warm pool's idle realms (used
+   *  on teardown / org suspend). Killing a process discards its realm; this then
+   *  drops the parked-idle realms so no worker leaks past teardown. */
   killAll(): void {
     for (const handle of this.processes.values()) handle.kill();
+    this.pool.destroy();
   }
 }

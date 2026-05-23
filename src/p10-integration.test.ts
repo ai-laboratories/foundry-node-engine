@@ -10,6 +10,7 @@
 import { describe, it, expect } from "vitest";
 import { MemoryVolume } from "@/memory-volume";
 import { ScriptEngine } from "@/script-engine";
+import { waitFor } from "@/testing/wait-for";
 
 function engineWith(files: Record<string, string>) {
   const vol = new MemoryVolume();
@@ -67,7 +68,9 @@ describe("child_process shell-runner seam (P7 → lit by P10)", () => {
       `,
     });
     engine.runFile("/app/run.js");
-    await new Promise((r) => setTimeout(r, 50)); // exec defers via macrotask
+    // exec defers via macrotask — wait for the callback to write the file
+    // (deterministic), not a fixed sleep.
+    await waitFor(() => vol.existsSync("/app/out.txt"));
     expect(vol.readFileSync("/app/out.txt", "utf8")).toBe("got:hello\n");
   });
 
@@ -84,7 +87,7 @@ describe("child_process shell-runner seam (P7 → lit by P10)", () => {
       `,
     });
     engine.runFile("/app/run.js");
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => vol.existsSync("/app/result.txt"));
     expect(vol.readFileSync("/app/result.txt", "utf8")).toBe("0:3 data.txt");
   });
 });
