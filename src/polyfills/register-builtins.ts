@@ -12,6 +12,7 @@
  */
 
 import { registerCoreModule } from "./registry";
+import { installErrorStackShim } from "./error-stack";
 import * as pathPolyfill from "./path";
 import eventsPolyfill from "./events";
 import bufferPolyfill, { Buffer } from "./buffer";
@@ -45,6 +46,11 @@ let registered = false;
 export function registerBuiltins(): void {
   if (registered) return;
   registered = true;
+
+  // Give non-V8 engines (Firefox/Safari) V8's `Error.captureStackTrace` +
+  // `prepareStackTrace` CallSite API, which Node packages like `depd` (an
+  // Express dependency) rely on. No-op on V8 (Chrome/Node).
+  installErrorStackShim();
 
   // P2 — POSIX path.
   registerCoreModule("path", pathPolyfill);
