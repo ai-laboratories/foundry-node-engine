@@ -31,6 +31,7 @@
 
   function fmt(a) {
     if (typeof a === "string") return a;
+    if (a instanceof Error) return a.stack || a.name + ": " + a.message;
     try { return JSON.stringify(a); } catch (e) { return String(a); }
   }
 

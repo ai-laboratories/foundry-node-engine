@@ -14,7 +14,21 @@ type Listener = (...args: unknown[]) => void;
 export class EventEmitter {
   // Listener lists keyed by event name. A wrapped "once" listener carries a
   // `.listener` back-reference so removeListener(original) still finds it.
-  _events: Map<string | symbol, Listener[]> = new Map();
+  //
+  // Exposed as a LAZILY-created accessor (not a plain field) so the methods work
+  // even when `EventEmitter.prototype` is mixed onto an object that never ran our
+  // constructor — a common Node pattern (e.g. Express's `mixin(app,
+  // EventEmitter.prototype)`, where `app.on(...)` would otherwise hit an
+  // undefined `_events`). A field initializer only runs for `new EventEmitter()`.
+  // (public, not `private`, so anonymous subclasses returned from factories can
+  // still be declared in the .d.ts — see the TS4094 note across the polyfills.)
+  _ev?: Map<string | symbol, Listener[]>;
+  get _events(): Map<string | symbol, Listener[]> {
+    return (this._ev ??= new Map());
+  }
+  set _events(m: Map<string | symbol, Listener[]>) {
+    this._ev = m;
+  }
   _maxListeners: number | undefined;
 
   static defaultMaxListeners = 10;

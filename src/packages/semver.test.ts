@@ -50,6 +50,15 @@ describe("satisfies — tilde / x-range / comparators / hyphen / OR", () => {
     expect(satisfies("1.5.0", ">=1.0.0 <2.0.0")).toBe(true);
     expect(satisfies("2.0.0", ">=1.0.0 <2.0.0")).toBe(false);
   });
+  it("whitespace between operator and version (`>= 2.1.2 < 3.0.0`)", () => {
+    // Real packages (e.g. a safer-buffer dependency seen via express) write the
+    // operator and version with a space; npm/semver allow it.
+    expect(satisfies("2.1.2", ">= 2.1.2 < 3.0.0")).toBe(true);
+    expect(satisfies("2.5.0", ">= 2.1.2 < 3.0.0")).toBe(true);
+    expect(satisfies("3.0.0", ">= 2.1.2 < 3.0.0")).toBe(false);
+    expect(satisfies("2.1.1", ">= 2.1.2 < 3.0.0")).toBe(false);
+    expect(maxSatisfying(["2.1.1", "2.1.2"], ">= 2.1.2 < 3.0.0")).toBe("2.1.2");
+  });
   it("hyphen range", () => {
     expect(satisfies("1.5.0", "1.2.3 - 2.3.4")).toBe(true);
     expect(satisfies("2.3.5", "1.2.3 - 2.3.4")).toBe(false);

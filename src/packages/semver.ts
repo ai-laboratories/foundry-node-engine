@@ -158,7 +158,12 @@ export function parseRange(range: string): ComparatorSet[] {
     .trim()
     .split("||")
     .map((unionPart) => {
-      const tokens = unionPart.trim().split(/\s+/).filter(Boolean);
+      // Collapse whitespace BETWEEN a comparator operator and its version
+      // (`>= 2.1.2` ≡ `>=2.1.2`) — npm/semver permit it, and many real packages
+      // write it that way. Without this, the whitespace split below tears `>=`
+      // off its version and the range never matches. (Hyphen ranges `a - b` are
+      // untouched: there's no operator before the spaces around `-`.)
+      const tokens = unionPart.trim().replace(/(>=|<=|>|<|=|~|\^)\s+/g, "$1").split(/\s+/).filter(Boolean);
       const set: Comparator[] = [];
       for (let i = 0; i < tokens.length; i++) {
         if (tokens[i + 1] === "-") {

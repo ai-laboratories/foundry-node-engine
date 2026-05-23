@@ -375,4 +375,24 @@ export function finished(stream: EventEmitter, cb: (err?: Error | null) => void)
 }
 
 export const Stream = Readable; // legacy alias used by some packages
-export default { Readable, Writable, Duplex, Transform, PassThrough, pipeline, finished, Stream: Readable };
+
+// Node compatibility: `require('stream')` is the **callable Stream base class**
+// (so it has a `.prototype`), with the stream classes + helpers attached as
+// properties — NOT a plain namespace object. Packages rely on both forms:
+//   util.inherits(MyStream, require('stream'))   // needs require('stream').prototype
+//   class MyStream extends require('stream') {}   // needs a constructable base
+//   const { Readable } = require('stream')        // needs the named props
+// We use `Readable` as that base (it extends EventEmitter and carries the
+// streaming surface). Attaching the classes to it mirrors Node's
+// `Stream.Readable = Readable` shape.
+const streamModule = Object.assign(Readable, {
+  Readable,
+  Writable,
+  Duplex,
+  Transform,
+  PassThrough,
+  pipeline,
+  finished,
+  Stream: Readable,
+});
+export default streamModule;
