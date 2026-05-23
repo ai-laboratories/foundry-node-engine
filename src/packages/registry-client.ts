@@ -11,6 +11,7 @@
  */
 
 import { maxSatisfying, parse as parseSemver } from "./semver";
+import { resolveFetch } from "../helpers/fetch";
 
 /** One published version's manifest (the fields the installer needs). */
 export interface VersionManifest {
@@ -50,9 +51,10 @@ export class RegistryClient {
   // Resolve the transport lazily so constructing a client (e.g. inside an
   // engine that may never install) doesn't require `fetch` to exist yet.
   private get fetcher(): typeof fetch {
-    const f = this.fetchImpl ?? (typeof fetch !== "undefined" ? fetch : undefined);
-    if (!f) throw new Error("RegistryClient: no fetch transport available for network operations");
-    return f;
+    // `resolveFetch` returns a transport safe to call detached (binds the
+    // platform `fetch` to its global so `this.fetcher(...)` never throws
+    // "Illegal invocation" in a browser).
+    return resolveFetch(this.fetchImpl);
   }
 
   // `@scope/name` → `@scope%2fname`; plain names pass through.

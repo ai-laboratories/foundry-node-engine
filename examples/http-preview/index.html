@@ -15,56 +15,35 @@
   </head>
   <body>
     <h1>FoundryNodeEngine — http preview</h1>
-    <p>A real HTTP server runs in the runtime; a service worker forwards the iframe's requests to it (incl. the page's <code>fetch('/api/time')</code>).</p>
+    <p>A real HTTP server (loaded from <code>app/server.js</code>) runs in the runtime; a service worker forwards the iframe's requests to it. It auto-refreshes every second, so uptime + request count keep climbing — proof it's live.</p>
     <div id="status">starting…</div>
     <iframe id="preview" title="preview"></iframe>
 
     <script type="module">
-      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/index.js";
+      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/browser.js";
+      import { loadFiles } from "../lib/seed.js";
       const status = (t) => (document.getElementById("status").textContent = t);
 
       try {
         if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
         if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
 
-        const fp = await FoundryNodeEngine.boot({
-          swUrl: "/__sw__.js", // registers the preview service worker
-          files: {
-            "/app/server.js": `
-              const http = require('http');
-              const started = Date.now();
-              http.createServer((req, res) => {
-                if (req.url === '/api/time') {
-                  res.writeHead(200, { 'content-type': 'application/json' });
-                  return res.end(JSON.stringify({ now: new Date().toISOString(), uptimeMs: Date.now() - started }));
-                }
-                res.writeHead(200, { 'content-type': 'text/html' });
-                res.end(\`<!doctype html><meta charset=utf-8>
-                  <body style="font-family:system-ui;padding:28px;background:#0b1020;color:#dfe">
-                  <h2>Served from inside your browser 🎉</h2>
-                  <p>Path: <b>\${req.url}</b></p>
-                  <pre id=t style="background:#111a33;padding:12px;border-radius:8px"></pre>
-                  <script>
-                    async function tick(){ const r = await fetch('/api/time'); document.getElementById('t').textContent = JSON.stringify(await r.json(), null, 2); }
-                    tick(); setInterval(tick, 1000);
-                  <\\/script></body>\`);
-              }).listen(3000);
-            \`,
-          },
-        });
+        // Load the app from real files (no embedded source, no escaping).
+        const files = await loadFiles("./app/", { "/app/server.js": "server.js", "/app/client.js": "client.js" });
+        const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
 
         // Answer the service worker's forwarded requests via a proxy over this runtime.
         const proxy = proxyForRegistry(fp.getEngine().getServerRegistry());
-        await navigator.serviceWorker.ready;
-        const controller = navigator.serviceWorker.controller
-          || await new Promise((res) => navigator.serviceWorker.addEventListener("controllerchange", () => res(navigator.serviceWorker.controller), { once: true }));
+        const reg = await navigator.serviceWorker.ready; // resolves to the active registration
         const channel = new MessageChannel();
         const bridge = createProxyBridge(proxy);
         channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
-        controller.postMessage({ type: "fp:bind" }, [channel.port2]);
+        // Bind to the active SW (avoids the page-not-yet-controlled race); the
+        // iframe is a fresh in-scope client, so the SW intercepts its requests.
+        reg.active.postMessage({ type: "fp:bind" }, [channel.port2]);
 
         fp.run("/app/server.js");
-        status(`server listening on :${fp.port()} — previewing ${previewUrl(3000, "/")}`);
+        status("server listening on :" + fp.port() + " — previewing " + previewUrl(3000, "/"));
         document.getElementById("preview").src = previewUrl(3000, "/");
       } catch (e) {
         status("ERROR: " + (e && e.message));

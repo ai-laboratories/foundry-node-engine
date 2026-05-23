@@ -12,6 +12,7 @@
 import { type CommandHandler, type ShellContext, type ShellResult, ok, fail } from "../shell-types";
 import type { CommandDeps } from "../commands/deps";
 import { GitRepo } from "./repo";
+import { resolveFetch } from "../../helpers/fetch";
 import { hashObject } from "./objects";
 import { unifiedDiff } from "./diff";
 import { encodePack, decodePack } from "./packfile";
@@ -362,10 +363,9 @@ export function makeGit(deps: CommandDeps): CommandHandler {
 
   // ---- network subcommands -------------------------------------------------
 
+  // Bound transport (safe to call detached — see helpers/fetch).
   function fetchImpl(): typeof fetch {
-    const f = deps.fetchImpl ?? (typeof fetch !== "undefined" ? fetch : undefined);
-    if (!f) throw new Error("git: no fetch transport available for network operations");
-    return f;
+    return resolveFetch(deps.fetchImpl);
   }
 
   async function gitClone(args: string[], ctx: ShellContext): Promise<ShellResult> {

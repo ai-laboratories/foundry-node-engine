@@ -63,6 +63,9 @@ describe("RequestProxy — preview", () => {
     expect(dec(res.body)).toContain("data-fp-preview");
     expect(dec(res.body)).toContain(PREVIEW_CLIENT_SCRIPT.slice(0, 20));
     expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    // Embeddable in a cross-origin-isolated (COEP) studio page — without this the
+    // browser blocks the preview iframe ("refused to connect" / blank).
+    expect(res.headers["cross-origin-embedder-policy"]).toBe("require-corp");
   });
   it("leaves non-HTML responses untouched", async () => {
     const reg = registryWith(3000, { statusCode: 200, statusMessage: "OK", headers: { "content-type": "application/json" }, body: enc('{"ok":true}') });

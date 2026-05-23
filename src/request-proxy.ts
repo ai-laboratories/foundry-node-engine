@@ -20,6 +20,7 @@
  */
 
 import type { ServerRegistry, VirtualResponse } from "./polyfills/net/server-registry";
+import { resolveFetch } from "./helpers/fetch";
 
 /** URL namespace the service worker + proxy share. */
 export const FP_PREFIX = "/__fp__";
@@ -174,8 +175,16 @@ export class RequestProxy {
       headers["content-type"] = ct;
       delete headers["content-length"]; // length changed by the injection
     }
-    // Preview responses are same-origin under the SW scope; mark them embeddable.
+    // The preview iframe is embedded in a cross-origin-isolated document (the
+    // studio page — isolation is REQUIRED for SharedArrayBuffer). Under COEP,
+    // the browser blocks any embedded frame whose response doesn't itself carry
+    // a COEP header. So every proxied preview response declares COEP
+    // `require-corp` (making the iframe embeddable + isolatable) and CORP
+    // `cross-origin` (so the iframe's own subresources — all served through this
+    // proxy — load under that policy). Without these the frame shows a blank
+    // "blocked"/"refused to connect" page.
     headers["cross-origin-resource-policy"] = "cross-origin";
+    headers["cross-origin-embedder-policy"] = "require-corp";
     return { statusCode: res.statusCode, statusMessage: res.statusMessage, headers, body };
   }
 
@@ -190,8 +199,12 @@ export class RequestProxy {
     if (!hostAllowed(host, this.allow)) {
       return errorResponse(403, `FoundryNodeEngine cors: '${host}' is not in allowedFetchDomains`);
     }
-    const fetchImpl = this.opts.fetchImpl ?? (typeof fetch !== "undefined" ? fetch : undefined);
-    if (!fetchImpl) return errorResponse(500, "FoundryNodeEngine cors: no fetch transport available");
+    let fetchImpl: typeof fetch;
+    try {
+      fetchImpl = resolveFetch(this.opts.fetchImpl); // bound — safe to call detached
+    } catch {
+      return errorResponse(500, "FoundryNodeEngine cors: no fetch transport available");
+    }
 
     // Drop hop-by-hop / preview headers before the upstream call.
     const upstreamHeaders = { ...req.headers };

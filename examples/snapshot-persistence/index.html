@@ -25,7 +25,7 @@
     <div id="out"></div>
 
     <script type="module">
-      import { FoundryNodeEngine } from "/dist/index.js";
+      import { FoundryNodeEngine } from "/dist/browser.js";
       const el = document.getElementById("out");
       const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
       const KEY = "demo-workspace";
@@ -53,7 +53,7 @@
 
         document.getElementById("save").onclick = async () => { await fp.save(KEY); log("snapshot saved ✓", "info"); };
         document.getElementById("reset").onclick = async () => {
-          const { defaultSnapshotStore } = await import("/dist/index.js");
+          const { defaultSnapshotStore } = await import("/dist/browser.js");
           await defaultSnapshotStore().delete(KEY);
           log("persisted workspace wiped — reload to start fresh.", "stderr");
         };
