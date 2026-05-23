@@ -1,0 +1,115 @@
+/**
+ * request-proxy tests (P12) — URL classification, preview dispatch + HTML
+ * injection, and the allowlist-gated CORS proxy.
+ */
+import { describe, it, expect } from "vitest";
+import { ServerRegistry, type VirtualResponse } from "@/polyfills/net/server-registry";
+import {
+  RequestProxy,
+  proxyForRegistry,
+  previewUrl,
+  corsProxyUrl,
+  parsePreview,
+  parseCors,
+  hostAllowed,
+  injectPreviewScript,
+  PREVIEW_CLIENT_SCRIPT,
+  type ProxyRequest,
+} from "@/request-proxy";
+
+const enc = (s: string) => new TextEncoder().encode(s);
+const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+const reqFor = (url: string, extra: Partial<ProxyRequest> = {}): ProxyRequest => ({ method: "GET", url, headers: {}, body: new Uint8Array(0), ...extra });
+
+// Register a one-shot HTTP server returning a fixed response.
+function registryWith(port: number, response: VirtualResponse): ServerRegistry {
+  const reg = new ServerRegistry();
+  reg.listenHttp(port, { dispatch: async () => response });
+  return reg;
+}
+
+describe("url helpers", () => {
+  it("previewUrl / parsePreview round-trip + query preservation", () => {
+    expect(previewUrl(3000, "/")).toBe("/__fp__/p/3000/");
+    expect(parsePreview("/__fp__/p/3000/api/x?q=1")).toEqual({ port: 3000, path: "/api/x?q=1" });
+    expect(parsePreview("/__fp__/p/3000")).toEqual({ port: 3000, path: "/" });
+    expect(parsePreview("/not/preview")).toBeNull();
+    expect(parsePreview("/__fp__/p/notaport/x")).toBeNull();
+  });
+  it("corsProxyUrl / parseCors round-trip", () => {
+    const u = corsProxyUrl("https://api.example.com/data?a=b");
+    expect(parseCors(u)).toBe("https://api.example.com/data?a=b");
+    expect(parseCors("/__fp__/p/3000/")).toBeNull();
+  });
+  it("hostAllowed: exact, subdomain, wildcard", () => {
+    expect(hostAllowed("api.example.com", ["example.com"])).toBe(true);
+    expect(hostAllowed("example.com", ["example.com"])).toBe(true);
+    expect(hostAllowed("evil.com", ["example.com"])).toBe(false);
+    expect(hostAllowed("anything.io", ["*"])).toBe(true);
+  });
+  it("injectPreviewScript inserts before </head> / into <body> / prepends", () => {
+    expect(injectPreviewScript("<head></head>", "X")).toContain("X</script></head>");
+    expect(injectPreviewScript("<body><p>", "X")).toMatch(/<body>.*data-fp-preview/);
+    expect(injectPreviewScript("plain", "X")).toMatch(/^<script data-fp-preview>X<\/script>plain/);
+  });
+});
+
+describe("RequestProxy — preview", () => {
+  it("dispatches to the port + injects the client script into HTML", async () => {
+    const reg = registryWith(3000, { statusCode: 200, statusMessage: "OK", headers: { "content-type": "text/html" }, body: enc("<html><head></head><body>hi</body></html>") });
+    const proxy = proxyForRegistry(reg);
+    const res = await proxy.handle(reqFor(previewUrl(3000, "/")));
+    expect(res.statusCode).toBe(200);
+    expect(dec(res.body)).toContain("data-fp-preview");
+    expect(dec(res.body)).toContain(PREVIEW_CLIENT_SCRIPT.slice(0, 20));
+    expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+  });
+  it("leaves non-HTML responses untouched", async () => {
+    const reg = registryWith(3000, { statusCode: 200, statusMessage: "OK", headers: { "content-type": "application/json" }, body: enc('{"ok":true}') });
+    const res = await proxyForRegistry(reg).handle(reqFor(previewUrl(3000, "/api")));
+    expect(dec(res.body)).toBe('{"ok":true}');
+  });
+  it("502 when no server listens on the port", async () => {
+    const res = await proxyForRegistry(new ServerRegistry()).handle(reqFor(previewUrl(4000, "/")));
+    expect(res.statusCode).toBe(502);
+  });
+  it("404 for an unrecognised route", async () => {
+    const res = await proxyForRegistry(new ServerRegistry()).handle(reqFor("/random"));
+    expect(res.statusCode).toBe(404);
+  });
+  it("request(port) dispatches directly", async () => {
+    const reg = registryWith(8080, { statusCode: 201, statusMessage: "Created", headers: {}, body: enc("done") });
+    const res = await proxyForRegistry(reg).request(8080, { method: "POST", path: "/x" });
+    expect(res.statusCode).toBe(201);
+    expect(dec(res.body)).toBe("done");
+  });
+});
+
+describe("RequestProxy — CORS proxy", () => {
+  const fakeFetch = ((async (url: string, init?: RequestInit) => {
+    return new Response(`fetched:${url}:${init?.method}`, { status: 200, headers: { "content-type": "text/plain" } });
+  }) as unknown) as typeof fetch;
+
+  it("403 when the host is not in allowedFetchDomains", async () => {
+    const proxy = new RequestProxy({ resolveRegistry: () => undefined, allowedFetchDomains: ["example.com"], fetchImpl: fakeFetch });
+    const res = await proxy.handle(reqFor(corsProxyUrl("https://evil.com/x")));
+    expect(res.statusCode).toBe(403);
+  });
+  it("proxies an allowed external fetch + adds CORS headers", async () => {
+    const proxy = new RequestProxy({ resolveRegistry: () => undefined, allowedFetchDomains: ["example.com"], fetchImpl: fakeFetch });
+    const res = await proxy.handle(reqFor(corsProxyUrl("https://api.example.com/data")));
+    expect(res.statusCode).toBe(200);
+    expect(dec(res.body)).toContain("fetched:https://api.example.com/data");
+    expect(res.headers["access-control-allow-origin"]).toBe("*");
+  });
+  it("400 on an invalid target url", async () => {
+    const proxy = new RequestProxy({ resolveRegistry: () => undefined, allowedFetchDomains: ["*"], fetchImpl: fakeFetch });
+    const res = await proxy.handle(reqFor(corsProxyUrl("not-a-url")));
+    expect(res.statusCode).toBe(400);
+  });
+  it("no allowlist ⇒ no external egress (loud 403, never silent)", async () => {
+    const proxy = new RequestProxy({ resolveRegistry: () => undefined, fetchImpl: fakeFetch });
+    const res = await proxy.handle(reqFor(corsProxyUrl("https://api.example.com/x")));
+    expect(res.statusCode).toBe(403);
+  });
+});

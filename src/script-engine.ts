@@ -1,0 +1,537 @@
+/**
+ * ScriptEngine — runs Node modules from the VFS in the browser.
+ * =============================================================
+ *
+ * Executes everything as CommonJS (one synchronous executor). Responsibilities:
+ *   1. Resolve a specifier to a VFS path (Node algorithm: core builtins,
+ *      relative/absolute with extension + index + directory `main`, and bare
+ *      `node_modules` walk honouring `package.json` `exports` via
+ *      `resolve.exports`).
+ *   2. Load + transform a module: `.json` → parsed; `.ts/.tsx/.jsx` →
+ *      `transformSync` (esbuild); ES-module JS → `esmToCjs` (acorn). Plain CJS
+ *      runs as-is.
+ *   3. Wrap in the CJS function scope (`require`/`module`/`exports`/
+ *      `__filename`/`__dirname`/`process`/`__import_meta`) and execute.
+ *   4. Cache by resolved filename (Node's module cache semantics).
+ *
+ * Builtins resolve through the core-module registry (P2a) — `fs`, `events`,
+ * etc. become available as their polyfill phases register them. The engine is
+ * complete for plain JS + TS now; more builtins = more registrations.
+ */
+
+import { MemoryVolume } from "./memory-volume";
+import { isEsModule, esmToCjs, prepareReplCode, topLevelDeclaredNames } from "./syntax-transforms";
+import { transformSync, needsTransform, loaderForFile } from "./transformer";
+import { getCoreModule, hasCoreModule } from "./polyfills/registry";
+import { registerBuiltins, ENGINE_GLOBALS } from "./polyfills/register-builtins";
+import { createProcess, type FoundryProcess } from "./polyfills/process";
+import { createConsole } from "./polyfills/console";
+import { createFs } from "./polyfills/fs";
+import { createChokidar } from "./polyfills/chokidar";
+import { createFsevents } from "./polyfills/fsevents";
+import { createReaddirp } from "./polyfills/readdirp";
+import { ServerRegistry } from "./polyfills/net/server-registry";
+import { createHttp } from "./polyfills/http";
+import { createHttps } from "./polyfills/https";
+import { createNet } from "./polyfills/net";
+import { createWs } from "./polyfills/ws";
+import { createChildProcess, type FoundryChildProcess } from "./polyfills/child_process";
+import { createWorkerThreads } from "./polyfills/worker_threads";
+import { Shell } from "./shell/shell";
+import { registerShellCommands } from "./shell/commands";
+import type { CommandDeps } from "./shell/commands/deps";
+import { PackageInstaller } from "./packages/installer";
+import { createModule } from "./polyfills/module";
+import { createWasi } from "./polyfills/wasi";
+import { createNapiHost, type FoundryNapiHost } from "./polyfills/napi-wasm";
+import { ProcessManager, type EngineWorkerFactory } from "./threading/process-manager";
+import { createExecHostClient } from "./threading/exec-host";
+import type { SyncChannelHandle } from "./threading/sync-channel";
+import * as posixPath from "./polyfills/path";
+import { exports as resolveExports } from "resolve.exports";
+
+/** A loaded module's record (Node's `Module` shape, trimmed to what we use). */
+export interface ModuleRecord {
+  id: string;
+  filename: string;
+  exports: unknown;
+  loaded: boolean;
+}
+
+export interface EngineOptions {
+  /** Initial working directory (default "/"). */
+  cwd?: string;
+  /** Environment variables exposed on `process.env`. */
+  env?: Record<string, string>;
+  /** stdout sink (default: no-op; the SDK/terminal wires this). */
+  onStdout?: (text: string) => void;
+  onStderr?: (text: string) => void;
+  /** Fired when an in-runtime server starts listening (so a preview opens). */
+  onServerReady?: (port: number) => void;
+  /** Factory that creates the engine-worker for `child_process.spawn('node')`.
+   *  Production wires the bundler-URL factory (P14); tests inject a bundled
+   *  one. Without it, spawning `node` throws (loud). */
+  engineWorkerFactory?: EngineWorkerFactory;
+  /** Network transport for the npm installer (P11). Default: platform `fetch`. */
+  fetchImpl?: typeof fetch;
+  /** npm registry base URL for the installer (P11). Default: public registry. */
+  registry?: string;
+  /** Factory for `worker_threads.Worker` (runs `worker-thread-entry`). Without
+   *  it, `new Worker()` throws (loud). Production wires the bundler-URL factory;
+   *  tests inject a bundled one. */
+  workerThreadFactory?: EngineWorkerFactory;
+  /** Tier-2 `execSync` channel (P14). Set ONLY on a worker engine: an async
+   *  command (npm install / git-remote) that tier-1 can't run synchronously
+   *  blocks on this channel while the main thread runs it (see `exec-host.ts`).
+   *  Blocking is illegal on the main thread, so a main-thread engine leaves this
+   *  unset and keeps throwing `ERR_SYNC_ASYNC` loudly. */
+  execHostChannel?: SyncChannelHandle;
+}
+
+// File extensions tried, in order, when a specifier has none.
+const EXTENSIONS = [".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".json"];
+
+export class ScriptEngine {
+  private vol: MemoryVolume;
+  private opts: EngineOptions;
+  private cache = new Map<string, ModuleRecord>();
+  private process: FoundryProcess;
+  // Extra globals injected into every module scope (Buffer, EventEmitter, …).
+  private globals = new Map<string, unknown>();
+  // Modules bound to THIS engine's volume/cwd (so they can't be shared via the
+  // global registry): process + fs + the VFS-backed watch shims + networking.
+  private engineModules = new Map<string, unknown>();
+  // This engine's listening servers (the proxy + SDK read this to route + open
+  // previews).
+  private serverRegistry: ServerRegistry;
+  // Spawns `node` sub-processes for child_process — only when an engine-worker
+  // factory was provided (else child_process.spawn('node') throws).
+  private processManager: ProcessManager | null = null;
+  // Host for napi-rs wasm packages (P8) — used internally by the package
+  // loader (P11) to run native addons; not a require()able module.
+  private napiHost!: FoundryNapiHost;
+  // The runtime's shell (P9 core + P10 commands). It backs the terminal AND the
+  // child_process shell-runner seam. `shellDeps` carries the late-bindable
+  // installer seam (P11 sets `shellDeps.installer`).
+  private shell!: Shell;
+  private shellDeps!: CommandDeps;
+
+  constructor(vol: MemoryVolume, opts: EngineOptions = {}) {
+    this.vol = vol;
+    this.opts = opts;
+    registerBuiltins(); // wire the registry-shareable builtins (path, events, …)
+    // The real `process` polyfill (P3), bound to this engine's cwd/env/sinks.
+    this.process = createProcess({ cwd: opts.cwd, env: opts.env, onStdout: opts.onStdout, onStderr: opts.onStderr });
+    this.engineModules.set("process", this.process);
+    // fs + watch shims are volume-specific (P4) — build them per engine.
+    const fs = createFs(vol, () => this.process.cwd());
+    this.engineModules.set("fs", fs);
+    this.engineModules.set("fs/promises", fs.promises);
+    this.engineModules.set("chokidar", createChokidar(vol));
+    this.engineModules.set("fsevents", createFsevents(vol));
+    this.engineModules.set("readdirp", createReaddirp(vol));
+    // Networking (P6): a per-engine server registry whose listen/close hooks
+    // drive process keep-alive + the onServerReady preview signal.
+    this.serverRegistry = new ServerRegistry({
+      onListen: (port) => {
+        this.process._ref();
+        opts.onServerReady?.(port);
+      },
+      onClose: () => this.process._unref(),
+    });
+    const http = createHttp(this.serverRegistry);
+    this.engineModules.set("http", http);
+    this.engineModules.set("https", createHttps(http));
+    this.engineModules.set("net", createNet(this.serverRegistry));
+    this.engineModules.set("ws", createWs(this.serverRegistry));
+    // worker_threads (P14): a real `Worker` runs a VFS module over this volume —
+    // the primitive napi-rs v3 addons need. The worker side (parentPort/
+    // workerData) is installed by worker-thread-entry via setEngineModule.
+    this.engineModules.set(
+      "worker_threads",
+      createWorkerThreads({ vol, getCwd: () => this.process.cwd(), getEnv: () => this.process.env, workerThreadFactory: opts.workerThreadFactory }),
+    );
+    // child_process (P7): `node` spawns go through a ProcessManager (only if a
+    // worker factory was provided); shell commands go through a runner the
+    // shell phase installs. Spawning `node` without a factory throws (loud).
+    if (opts.engineWorkerFactory) {
+      this.processManager = new ProcessManager(vol, opts.engineWorkerFactory);
+    }
+    const childProcess: FoundryChildProcess = createChildProcess({
+      spawnNode: (args, runOpts) => {
+        if (!this.processManager) {
+          throw Object.assign(new Error("child_process.spawn('node'): no engineWorkerFactory configured"), { code: "ENOWORKER" });
+        }
+        return this.processManager.spawn("node", args, runOpts);
+      },
+      getCwd: () => this.process.cwd(),
+      getEnv: () => this.process.env,
+    });
+    this.engineModules.set("child_process", childProcess);
+    // P8 engine-specific modules: `module` (createRequire uses the resolver),
+    // `wasi` (binds the VFS + stdio), and the napi-rs host (internal — used by
+    // the package loader, not require()d).
+    this.engineModules.set("module", createModule((dir) => this.makeRequire(dir)));
+    this.engineModules.set(
+      "wasi",
+      createWasi(vol, (s) => this.process.stdout.write(s), (s) => this.process.stderr.write(s)),
+    );
+    this.napiHost = createNapiHost(vol, (s) => this.process.stdout.write(s), (s) => this.process.stderr.write(s));
+
+    // P10: the shell + its command set, wired into child_process. `node` in the
+    // shell runs through a fresh in-process engine over this same volume so its
+    // output is captured as the command's stdout (not the terminal sink). The
+    // installer seam is left unset for P11 to fill on `this.shellDeps`.
+    this.shellDeps = {
+      // Synchronous: all the work (executeCode/runFile) is synchronous, so a
+      // script that completes synchronously returns a synchronous ShellResult —
+      // which is what lets `execSync('node …')` work. The async `exec` path
+      // awaits it transparently.
+      runNode: (args, sctx) => {
+        let out = "";
+        let err = "";
+        const child = new ScriptEngine(this.vol, {
+          cwd: sctx.cwd,
+          env: sctx.env,
+          onStdout: (t) => (out += t),
+          onStderr: (t) => (err += t),
+          engineWorkerFactory: this.opts.engineWorkerFactory,
+        });
+        const proc = child.getProcess();
+        try {
+          if (args[0] === "-e" || args[0] === "--eval") {
+            child.executeCode(args[1] ?? "", "/__eval__.js");
+          } else {
+            const file = args.find((a) => !a.startsWith("-"));
+            if (!file) return { stdout: "", stderr: "node: no script file specified\n", exitCode: 1 };
+            const abs = sctx.resolve(file);
+            proc.argv = ["node", abs, ...args.slice(args.indexOf(file) + 1)];
+            child.runFile(abs);
+          }
+          return { stdout: out, stderr: err, exitCode: proc.exitCode ?? 0 };
+        } catch (e) {
+          return { stdout: out, stderr: err + (e as Error).message + "\n", exitCode: 1 };
+        }
+      },
+    };
+    // P11: the in-browser npm installer fills the seam P10 left open, so
+    // `npm`/`pnpm`/`yarn`/`bun install` light up. It resolves its `fetch`
+    // lazily (constructing the engine never requires a transport).
+    this.shellDeps.installer = new PackageInstaller({ fetchImpl: opts.fetchImpl, registry: opts.registry });
+    this.shell = new Shell(vol, { cwd: opts.cwd, env: opts.env });
+    registerShellCommands(this.shell, this.shellDeps);
+    // child_process exec/non-node spawn now flow through the shell (P7 seam).
+    childProcess.setShellRunner(async (command, _runOpts, onStdout, onStderr) => {
+      const r = await this.shell.exec(command);
+      if (r.stdout) onStdout(r.stdout);
+      if (r.stderr) onStderr(r.stderr);
+      return r.exitCode;
+    });
+    // child_process.execSync/spawnSync run the shell SYNCHRONOUSLY. Tier-1: the
+    // sync command set runs in-thread. Tier-2: an async command (install /
+    // git-remote) throws ERR_SYNC_ASYNC — when this engine has an exec-host
+    // channel (worker mode), block on it while the main thread runs the command;
+    // otherwise rethrow loudly (a main-thread engine cannot block).
+    const tier2 = opts.execHostChannel ? createExecHostClient(opts.execHostChannel) : null;
+    childProcess.setShellRunnerSync((command, runOpts) => {
+      try {
+        const r = this.shell.execSync(command, runOpts.input);
+        return { stdout: r.stdout, stderr: r.stderr, status: r.exitCode };
+      } catch (e) {
+        if ((e as { code?: string }).code === "ERR_SYNC_ASYNC" && tier2) return tier2(command, runOpts);
+        throw e;
+      }
+    });
+    // This engine's shell serves tier-2 execSync for any `node` sub-processes it
+    // spawns (the worker blocks on its exec channel; this thread runs the async
+    // command on this shell against the shared volume).
+    this.processManager?.setExecHost(this.shell);
+
+    // Inject the Node globals that aren't ambient in the browser (Buffer, …).
+    for (const [name, value] of Object.entries(ENGINE_GLOBALS)) this.globals.set(name, value);
+    // The program's `console` must flow to this engine's stdout/stderr sinks
+    // (so spawned processes + the terminal capture it), not devtools.
+    this.globals.set("console", createConsole(this.process));
+  }
+
+  /** The engine's `process` (so a process worker can read `exitCode` + listen
+   *  for `exit`). Same object `require('process')` returns. */
+  getProcess(): FoundryProcess {
+    return this.process;
+  }
+
+  /** This engine's server registry — the proxy (P12) + SDK (P14) dispatch HTTP
+   *  requests to listening servers + enumerate live preview ports through it. */
+  getServerRegistry(): ServerRegistry {
+    return this.serverRegistry;
+  }
+
+  /** This engine's ProcessManager (null when no `engineWorkerFactory` was given).
+   *  The SDK (P14) spawns the user's `node` processes through it; its exec-host
+   *  is already wired to this engine's shell (tier-2 execSync). */
+  getProcessManager(): ProcessManager | null {
+    return this.processManager;
+  }
+
+  /** The napi-rs wasm host (P8) — the package loader uses it to run native
+   *  addons that ship as `wasm32-wasi` modules. */
+  getNapiHost(): FoundryNapiHost {
+    return this.napiHost;
+  }
+
+  /** The runtime's shell (P9 core + P10 commands) — the terminal drives this. */
+  getShell(): Shell {
+    return this.shell;
+  }
+
+  /** The shell's command deps — P11 sets `.installer` here to enable `npm
+   *  install` without re-registering commands. */
+  getShellDeps(): CommandDeps {
+    return this.shellDeps;
+  }
+
+  /** Override an engine-bound module (`require(name)` returns `value` in this
+   *  engine). Used by worker-thread-entry to install the worker-side
+   *  `worker_threads` (parentPort/workerData) over the main-thread default. */
+  setEngineModule(name: string, value: unknown): void {
+    this.engineModules.set(name, value);
+  }
+
+  /** Inject/override a module-scope global (`Buffer`, `EventEmitter`, …). */
+  setGlobal(name: string, value: unknown): void {
+    if (name === "process") {
+      this.process = value as FoundryProcess;
+      this.engineModules.set("process", value); // keep require('process') in sync
+    } else {
+      this.globals.set(name, value);
+    }
+  }
+
+  // ===== Resolution ========================================================
+
+  /** Resolve a specifier (from `fromDir`) to an absolute VFS path or a core
+   *  builtin marker `core:<name>`. Throws MODULE_NOT_FOUND otherwise. */
+  resolve(specifier: string, fromDir = this.process.cwd ? (this.process.cwd as () => string)() : "/"): string {
+    if (hasCoreModule(specifier)) return `core:${specifier.replace(/^node:/, "")}`;
+    if (specifier.startsWith("node:")) {
+      throw this.notFound(specifier); // unknown builtin — loud, no fallback
+    }
+    if (specifier.startsWith("/") || specifier.startsWith("./") || specifier.startsWith("../")) {
+      const base = posixPath.resolve(fromDir, specifier);
+      const hit = this.resolveAsFile(base) ?? this.resolveAsDirectory(base);
+      if (hit) return hit;
+      throw this.notFound(specifier);
+    }
+    const hit = this.resolveNodeModules(specifier, fromDir);
+    if (hit) return hit;
+    throw this.notFound(specifier);
+  }
+
+  // Try `p`, then `p` + each extension.
+  private resolveAsFile(p: string): string | null {
+    if (this.vol.existsSync(p) && this.vol.statSync(p).isFile()) return p;
+    for (const ext of EXTENSIONS) {
+      if (this.vol.existsSync(p + ext) && this.vol.statSync(p + ext).isFile()) return p + ext;
+    }
+    return null;
+  }
+
+  // Try `p`'s package.json (main/exports), then `p/index.*`.
+  private resolveAsDirectory(p: string): string | null {
+    if (!this.vol.existsSync(p) || !this.vol.statSync(p).isDirectory()) return null;
+    const pkgPath = posixPath.join(p, "package.json");
+    if (this.vol.existsSync(pkgPath)) {
+      const pkg = JSON.parse(this.vol.readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+      const fromExports = this.resolveExportsField(pkg, ".");
+      if (fromExports) {
+        const target = this.resolveAsFile(posixPath.join(p, fromExports));
+        if (target) return target;
+      }
+      const main = (pkg.main as string) || (pkg.module as string);
+      if (main) {
+        const target = this.resolveAsFile(posixPath.join(p, main)) ?? this.resolveAsDirectory(posixPath.join(p, main));
+        if (target) return target;
+      }
+    }
+    return this.resolveAsFile(posixPath.join(p, "index"));
+  }
+
+  // Walk up `node_modules` directories from `fromDir` looking for the package.
+  private resolveNodeModules(specifier: string, fromDir: string): string | null {
+    const { pkgName, subpath } = splitBareSpecifier(specifier);
+    let dir = posixPath.resolve(fromDir);
+    for (;;) {
+      const pkgDir = posixPath.join(dir, "node_modules", pkgName);
+      if (this.vol.existsSync(pkgDir)) {
+        const pkgJsonPath = posixPath.join(pkgDir, "package.json");
+        if (subpath === ".") {
+          const hit = this.resolveAsDirectory(pkgDir);
+          if (hit) return hit;
+        } else if (this.vol.existsSync(pkgJsonPath)) {
+          const pkg = JSON.parse(this.vol.readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
+          const mapped = this.resolveExportsField(pkg, "./" + subpath);
+          const candidate = mapped ? posixPath.join(pkgDir, mapped) : posixPath.join(pkgDir, subpath);
+          const hit = this.resolveAsFile(candidate) ?? this.resolveAsDirectory(candidate);
+          if (hit) return hit;
+        } else {
+          const candidate = posixPath.join(pkgDir, subpath);
+          const hit = this.resolveAsFile(candidate) ?? this.resolveAsDirectory(candidate);
+          if (hit) return hit;
+        }
+      }
+      const parent = posixPath.dirname(dir);
+      if (parent === dir) return null; // reached root
+      dir = parent;
+    }
+  }
+
+  // Use `resolve.exports` to map a subpath through a package.json `exports`
+  // field (conditions: import/require/default + browser/node). Returns the
+  // first target, or null if no `exports` map / no match.
+  private resolveExportsField(pkg: Record<string, unknown>, subpath: string): string | null {
+    if (!pkg.exports) return null;
+    try {
+      const out = resolveExports(pkg as never, subpath, { browser: true, conditions: ["require", "default"] });
+      return out && out.length > 0 ? out[0].replace(/^\.\//, "") : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private notFound(specifier: string): Error {
+    const err = new Error(`Cannot find module '${specifier}'`) as Error & { code: string };
+    err.code = "MODULE_NOT_FOUND";
+    return err;
+  }
+
+  // ===== Loading + execution ==============================================
+
+  // The `require` function handed to a module, bound to the module's directory.
+  private makeRequire(fromDir: string): ((id: string) => unknown) & { resolve: (id: string) => string; cache: Map<string, ModuleRecord> } {
+    const require = (id: string): unknown => {
+      // Engine-specific modules (process/fs/chokidar/…) bound to this volume —
+      // checked before the shared registry. `node:` prefix is normalised.
+      const norm = id.startsWith("node:") ? id.slice(5) : id;
+      if (this.engineModules.has(norm)) return this.engineModules.get(norm);
+      if (hasCoreModule(id)) return getCoreModule(id);
+      const resolved = this.resolve(id, fromDir);
+      if (resolved.startsWith("core:")) return getCoreModule(resolved.slice(5));
+      return this.loadModule(resolved);
+    };
+    require.resolve = (id: string): string => this.resolve(id, fromDir);
+    require.cache = this.cache;
+    return require;
+  }
+
+  /** Load (or return cached) a module by its resolved absolute filename. */
+  loadModule(filename: string): unknown {
+    const cached = this.cache.get(filename);
+    if (cached) return cached.exports;
+
+    const record: ModuleRecord = { id: filename, filename, exports: {}, loaded: false };
+    this.cache.set(filename, record); // cache before executing (circular deps)
+
+    const raw = this.vol.readFileSync(filename, "utf8");
+    if (filename.endsWith(".json")) {
+      record.exports = JSON.parse(raw);
+      record.loaded = true;
+      return record.exports;
+    }
+
+    let code = needsTransform(filename) ? transformSync(raw, { loader: loaderForFile(filename), sourcefile: filename, format: "cjs" }).code : raw;
+    if (isEsModule(code)) code = esmToCjs(code);
+
+    this.execModule(code, record);
+    record.loaded = true;
+    return record.exports;
+  }
+
+  // Wrap source in the CJS function scope and run it.
+  private execModule(code: string, record: ModuleRecord): void {
+    const dir = posixPath.dirname(record.filename);
+    const module = { exports: record.exports as Record<string, unknown> };
+    const require = this.makeRequire(dir);
+    const importMeta = { url: "file://" + record.filename };
+
+    // The CJS scope params + injected globals (Buffer, etc.). `__fp_require` is
+    // the private name esmToCjs emits for converted imports — so a module that
+    // declares its own `const require = createRequire(import.meta.url)` (valid
+    // ESM) doesn't depend on the injected `require`. We OMIT any param a module
+    // redeclares at top level (require/__filename/… or a global like `Buffer`),
+    // which would otherwise throw "Identifier 'x' has already been declared".
+    const shadowed = topLevelDeclaredNames(code);
+    const candidates: Array<[string, unknown]> = [
+      ["exports", module.exports],
+      ["require", require],
+      ["module", module],
+      ["__filename", record.filename],
+      ["__dirname", dir],
+      ["process", this.process],
+      ["__import_meta", importMeta],
+      ["__fp_require", require],
+      ...[...this.globals.entries()],
+    ];
+    const params = candidates.filter(([name]) => !shadowed.has(name));
+    const fn = new Function(...params.map(([name]) => name), code);
+    fn(...params.map(([, value]) => value));
+    record.exports = module.exports;
+  }
+
+  // ===== Public entry points ==============================================
+
+  /** Run a source string as a module at `filename`, returning its exports. */
+  executeCode(code: string, filename = "/__eval__.js"): unknown {
+    const record: ModuleRecord = { id: filename, filename, exports: {}, loaded: false };
+    let out = needsTransform(filename) ? transformSync(code, { loader: loaderForFile(filename), sourcefile: filename, format: "cjs" }).code : code;
+    if (isEsModule(out)) out = esmToCjs(out);
+    this.execModule(out, record);
+    return record.exports;
+  }
+
+  /** Require an absolute file (entry point). */
+  runFile(filename: string): unknown {
+    return this.loadModule(this.resolve(filename, posixPath.dirname(filename)));
+  }
+
+  /** Clear the module cache (e.g. before re-running an edited app). */
+  clearCache(): void {
+    this.cache.clear();
+  }
+
+  /** A persistent REPL — like `node`'s. `eval(code)` runs against a shared
+   *  context that survives across calls and returns the value of the last
+   *  expression. Top-level `const`/`let`/`var` are rewritten to assignments on
+   *  the context (the standard REPL trick) so declared bindings persist. */
+  createREPL(): { eval: (code: string) => unknown } {
+    const ctx: Record<string, unknown> = {};
+    const require = this.makeRequire(this.process.cwd ? (this.process.cwd as () => string)() : "/");
+    return {
+      eval: (code: string): unknown => {
+        const prepared = prepareReplCode(code);
+        // `with(ctx)` makes bare names read/write the persistent context.
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        const run = new Function("__ctx", "require", "process", `with (__ctx) { ${prepared} }`);
+        return run(ctx, require, this.process);
+      },
+    };
+  }
+}
+
+
+/** Split `@scope/pkg/sub/path` or `pkg/sub` into the package name + subpath. */
+export function splitBareSpecifier(specifier: string): { pkgName: string; subpath: string } {
+  const parts = specifier.split("/");
+  if (specifier.startsWith("@")) {
+    const pkgName = parts.slice(0, 2).join("/");
+    const sub = parts.slice(2).join("/");
+    return { pkgName, subpath: sub ? sub : "." };
+  }
+  const pkgName = parts[0];
+  const sub = parts.slice(1).join("/");
+  return { pkgName, subpath: sub ? sub : "." };
+}
+
+/** Convenience: build a volume-backed engine and run a string. */
+export function executeCode(vol: MemoryVolume, code: string, opts?: EngineOptions): unknown {
+  return new ScriptEngine(vol, opts).executeCode(code);
+}

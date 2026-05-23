@@ -1,0 +1,85 @@
+# foundry-node-engine
+
+**FoundryNodeEngine** — a clean-room, browser-native **Node.js runtime**. It runs
+real Node.js code (and a real npm/git shell) entirely inside a browser tab: an
+in-memory virtual filesystem, a CJS/ESM script engine, ~53 Node built-in
+polyfills, `SharedArrayBuffer`-backed worker threading (incl. `worker_threads`
+and napi-rs WASM addons), an in-browser npm installer, and a service-worker
+request proxy for live preview.
+
+It is FlowFoundry's own implementation, written from a behavioural spec — **not**
+a fork of any Commons-Clause project — so it is free to ship inside commercial
+products. It is the engine under **Studio Workbench** (the vibecode IDE) and the
+preview runtime for vibecode-studio apps.
+
+## Install
+
+```bash
+pnpm add foundry-node-engine
+# optional, for in-browser TS/JSX transforms:
+pnpm add esbuild-wasm
+```
+
+## Quick start
+
+```ts
+import { FoundryNodeEngine } from "foundry-node-engine";
+
+// Must run in a cross-origin-isolated context (COEP: require-corp + COOP:
+// same-origin) so SharedArrayBuffer is available — boot() throws loudly otherwise.
+const fp = await FoundryNodeEngine.boot({
+  files: {
+    "/app/server.js": `require('http').createServer((_, res) => res.end('hi')).listen(3000);`,
+  },
+});
+
+await fp.install(["left-pad"]);   // in-browser npm install
+fp.run("/app/server.js");          // start a server in the runtime
+const res = await fp.request(3000, { path: "/" });  // hit it through the proxy
+await fp.save("my-workspace");     // persist (IndexedDB + LRU)
+```
+
+### SDK surface
+
+`FoundryNodeEngine.boot({ files, workdir, env, swUrl, onServerReady, allowedFetchDomains, registry, fetchImpl, engineWorkerFactory, workerThreadFactory, previewScript, snapshotStore, snapshot })`
+
+- `fp.fs.*` — read/write the VFS
+- `fp.run(entry)` — run an entry in the runtime engine (long-running servers)
+- `fp.spawn('node', [args])` — a real sub-process (worker + shared VFS) → `ProcessHandle`
+- `fp.install(['pkg'], { dev })` — in-browser npm install
+- `fp.request(port, { path, … })` / `fp.port()` / `fp.ports()` — preview routing
+- `fp.snapshot()` / `fp.restore(snap)` — the portable workspace format
+- `fp.save(key)` / `fp.load(key)` — IndexedDB + LRU persistence
+- `fp.createTerminal({ prompt, history })` — an xterm-bindable terminal session
+- events: `output` · `error` · `server-ready` · `exit`
+
+Lower-level building blocks (`MemoryVolume`, `ScriptEngine`, `Shell`,
+`ProcessManager`, `RequestProxy`, the polyfills, the git/npm engine, the
+isolation header helpers) are all exported from the package root.
+
+## Cross-origin isolation
+
+The runtime's synchronous cross-thread machinery needs `SharedArrayBuffer`,
+which the browser only grants a **cross-origin-isolated** document. Serve the
+hosting route with:
+
+```
+Cross-Origin-Embedder-Policy: require-corp
+Cross-Origin-Opener-Policy: same-origin
+```
+
+The package exports `studioHeaderRules`, `ISOLATION_HEADERS`, the
+`canUseSyncChannel()` guard, the `serveFoundryNodeEngine()` fetch-server, and a Vite
+plugin to wire this up.
+
+## Build
+
+```bash
+pnpm build      # tsup → dist/ (ESM + .d.ts)
+pnpm test       # vitest
+pnpm typecheck  # tsc --noEmit
+```
+
+## License
+
+Proprietary — © FlowFoundry. All rights reserved. `UNLICENSED`.

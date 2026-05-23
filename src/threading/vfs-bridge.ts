@@ -1,0 +1,253 @@
+/**
+ * vfs-bridge — give a worker synchronous access to the main thread's VFS.
+ * =======================================================================
+ *
+ * A spawned process runs the ScriptEngine in a worker, but the files live in
+ * the MAIN thread's MemoryVolume. So the worker's engine needs *synchronous*
+ * file ops against that remote volume. We do it over the P2 sync-channel:
+ *
+ *   - `VfsServer` (main thread): serves VFS operations against the real volume,
+ *     using the ASYNC channel server (`Atomics.waitAsync`) since the main
+ *     thread can't block.
+ *   - `VfsClient` (worker): a MemoryVolume-shaped object whose every sync method
+ *     sends an op over the channel and blocks (legal in a worker) for the
+ *     result. The engine + fs polyfill treat it exactly like a local volume.
+ *
+ * Stats carry methods, so they're serialised to plain fields on the wire and
+ * rebuilt into a `FileStat` on the client. VFS errors are returned in-band with
+ * their `code` preserved (so `err.code === 'ENOENT'` branches still work) —
+ * not flattened to a bare message.
+ */
+
+import type { MemoryVolume, FileStat, SystemError } from "../memory-volume";
+import { makeSystemError } from "../memory-volume";
+import { SyncChannelController, serveSyncChannelAsync, encodeText, decodeText, type SyncChannelHandle } from "./sync-channel";
+import { bytesToBase64, base64ToBytes } from "../helpers/byte-encoding";
+
+// Wire form of a stat (no methods — rebuilt on the client).
+interface WireStat {
+  kind: "file" | "directory" | "symlink";
+  size: number;
+  mode: number;
+  mtimeMs: number;
+  ino: number;
+}
+function toWireStat(st: FileStat): WireStat {
+  return {
+    kind: st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symlink" : "file",
+    size: st.size,
+    mode: st.mode,
+    mtimeMs: st.mtimeMs,
+    ino: st.ino,
+  };
+}
+function fromWireStat(w: WireStat): FileStat {
+  const d = new Date(w.mtimeMs);
+  return {
+    isFile: () => w.kind === "file",
+    isDirectory: () => w.kind === "directory",
+    isSymbolicLink: () => w.kind === "symlink",
+    isBlockDevice: () => false,
+    isCharacterDevice: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+    size: w.size,
+    mode: w.mode,
+    mtime: d,
+    atime: d,
+    ctime: d,
+    birthtime: d,
+    mtimeMs: w.mtimeMs,
+    atimeMs: w.mtimeMs,
+    ctimeMs: w.mtimeMs,
+    birthtimeMs: w.mtimeMs,
+    nlink: 1,
+    uid: 0,
+    gid: 0,
+    dev: 1,
+    ino: w.ino,
+    rdev: 0,
+    blksize: 4096,
+    blocks: Math.ceil(w.size / 512),
+  };
+}
+
+// ---- main-thread server -------------------------------------------------
+
+/**
+ * Serve VFS operations from the real volume to a worker. Returns a stop fn.
+ * Each request is `{ op, args }`; the response is `{ v }` (value) or
+ * `{ e: { message, code } }` for a VFS error (code preserved).
+ */
+export function startVfsServer(vol: MemoryVolume, handle: SyncChannelHandle): () => void {
+  return serveSyncChannelAsync(handle, (reqBytes) => {
+    const { op, args } = JSON.parse(decodeText(reqBytes)) as { op: string; args: unknown[] };
+    let value: unknown;
+    try {
+      value = dispatch(vol, op, args);
+    } catch (err) {
+      const e = err as SystemError;
+      return encodeText(JSON.stringify({ e: { message: e.message, code: e.code ?? "EUNKNOWN" } }));
+    }
+    return encodeText(JSON.stringify({ v: value }));
+  });
+}
+
+// Apply one op to the real volume, returning a JSON-safe value. Binary
+// content (read/write) is base64; stats are wire-serialised.
+function dispatch(vol: MemoryVolume, op: string, args: unknown[]): unknown {
+  const p = args[0] as string;
+  switch (op) {
+    case "readFile":
+      return { b: bytesToBase64(vol.readFileSync(p)) };
+    case "writeFile":
+      return vol.writeFileSync(p, base64ToBytes(args[1] as string)), null;
+    case "appendFile":
+      return vol.appendFileSync(p, base64ToBytes(args[1] as string)), null;
+    case "exists":
+      return vol.existsSync(p);
+    case "stat":
+      return toWireStat(vol.statSync(p));
+    case "lstat":
+      return toWireStat(vol.lstatSync(p));
+    case "readdir":
+      return vol.readdirSync(p);
+    case "mkdir":
+      return vol.mkdirSync(p, args[1] as { recursive?: boolean }), null;
+    case "unlink":
+      return vol.unlinkSync(p), null;
+    case "rmdir":
+      return vol.rmdirSync(p), null;
+    case "rm":
+      return vol.rmSync(p, args[1] as { recursive?: boolean; force?: boolean }), null;
+    case "rename":
+      return vol.renameSync(p, args[1] as string), null;
+    case "copyFile":
+      return vol.copyFileSync(p, args[1] as string), null;
+    case "realpath":
+      return vol.realpathSync(p);
+    case "readlink":
+      return vol.readlinkSync(p);
+    case "symlink":
+      return vol.symlinkSync(p, args[1] as string), null;
+    case "chmod":
+      return vol.chmodSync(p, args[1] as number), null;
+    case "truncate":
+      return vol.truncateSync(p, args[1] as number), null;
+    case "access":
+      return vol.accessSync(p), null;
+    default:
+      throw new Error(`VfsServer: unknown op '${op}'`);
+  }
+}
+
+// ---- worker-side client -------------------------------------------------
+
+/**
+ * A MemoryVolume-compatible object that proxies sync ops to the main thread.
+ * Cast to `MemoryVolume` where the engine/fs expect one (it implements every
+ * sync method they call). Watch/events/snapshot aren't proxiable across the
+ * boundary and throw a clear error if a spawned process uses them.
+ */
+export class VfsClient {
+  private ctrl: SyncChannelController;
+  constructor(handle: SyncChannelHandle) {
+    this.ctrl = new SyncChannelController(handle);
+  }
+
+  // Send one op and return its decoded value, or throw the preserved error.
+  private call(op: string, args: unknown[]): unknown {
+    const resBytes = this.ctrl.request(encodeText(JSON.stringify({ op, args })));
+    const res = JSON.parse(decodeText(resBytes)) as { v?: unknown; e?: { message: string; code: string } };
+    if (res.e) throw makeSystemError(res.e.code as never, op, String(args[0]));
+    return res.v;
+  }
+
+  // `normalize` is pure — done locally to avoid a round-trip on every resolve.
+  normalize(p: string): string {
+    if (typeof p !== "string" || p.length === 0) return "/";
+    const out: string[] = [];
+    for (const seg of p.split("/")) {
+      if (seg === "" || seg === ".") continue;
+      if (seg === "..") out.pop();
+      else out.push(seg);
+    }
+    return "/" + out.join("/");
+  }
+
+  existsSync(p: string): boolean {
+    return this.call("exists", [p]) as boolean;
+  }
+  readFileSync(p: string, encoding?: "utf8" | "utf-8"): Uint8Array | string {
+    const { b } = this.call("readFile", [p]) as { b: string };
+    const bytes = base64ToBytes(b);
+    return encoding ? new TextDecoder().decode(bytes) : bytes;
+  }
+  writeFileSync(p: string, data: string | Uint8Array): void {
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    this.call("writeFile", [p, bytesToBase64(bytes)]);
+  }
+  appendFileSync(p: string, data: string | Uint8Array): void {
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    this.call("appendFile", [p, bytesToBase64(bytes)]);
+  }
+  statSync(p: string): FileStat {
+    return fromWireStat(this.call("stat", [p]) as WireStat);
+  }
+  lstatSync(p: string): FileStat {
+    return fromWireStat(this.call("lstat", [p]) as WireStat);
+  }
+  readdirSync(p: string): string[] {
+    return this.call("readdir", [p]) as string[];
+  }
+  mkdirSync(p: string, opts?: { recursive?: boolean }): void {
+    this.call("mkdir", [p, opts]);
+  }
+  unlinkSync(p: string): void {
+    this.call("unlink", [p]);
+  }
+  rmdirSync(p: string): void {
+    this.call("rmdir", [p]);
+  }
+  rmSync(p: string, opts?: { recursive?: boolean; force?: boolean }): void {
+    this.call("rm", [p, opts]);
+  }
+  renameSync(from: string, to: string): void {
+    this.call("rename", [from, to]);
+  }
+  copyFileSync(src: string, dst: string): void {
+    this.call("copyFile", [src, dst]);
+  }
+  realpathSync(p: string): string {
+    return this.call("realpath", [p]) as string;
+  }
+  readlinkSync(p: string): string {
+    return this.call("readlink", [p]) as string;
+  }
+  symlinkSync(target: string, path: string): void {
+    this.call("symlink", [target, path]);
+  }
+  linkSync(existing: string, path: string): void {
+    this.call("copyFile", [existing, path]); // hardlink ≈ copy across the worker boundary
+  }
+  chmodSync(p: string, mode: number): void {
+    this.call("chmod", [p, mode]);
+  }
+  chownSync(): void {
+    /* no-op (VFS has no real ownership) */
+  }
+  truncateSync(p: string, len?: number): void {
+    this.call("truncate", [p, len]);
+  }
+  accessSync(p: string): void {
+    this.call("access", [p]);
+  }
+
+  // Not proxiable across the worker boundary — loud, no silent no-op (CR7).
+  watch(): never {
+    throw new Error("fs.watch is not available inside a spawned process worker");
+  }
+  onGlobalChange(): never {
+    throw new Error("VFS change feed is not available inside a spawned process worker");
+  }
+}

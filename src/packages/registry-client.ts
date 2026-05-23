@@ -1,0 +1,108 @@
+/**
+ * registry-client — the npm registry client.
+ * ===========================================
+ *
+ * Talks the npm registry HTTP API over `fetch`: fetch a package's *packument*
+ * (`GET {registry}/{name}` → all versions + `dist-tags`), resolve a range/tag to
+ * a concrete version manifest (via the semver resolver), and download a
+ * version's tarball (`dist.tarball`). Scoped names (`@scope/pkg`) are
+ * URL-encoded. No caching policy here beyond a per-instance packument memo — the
+ * installer owns the dependency graph + dedup.
+ */
+
+import { maxSatisfying, parse as parseSemver } from "./semver";
+
+/** One published version's manifest (the fields the installer needs). */
+export interface VersionManifest {
+  name: string;
+  version: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  dist: { tarball: string; integrity?: string; shasum?: string };
+}
+
+/** The registry's per-package document. */
+export interface Packument {
+  name: string;
+  "dist-tags": Record<string, string>;
+  versions: Record<string, VersionManifest>;
+}
+
+export interface RegistryOptions {
+  /** Registry base URL (default the public npm registry). */
+  registry?: string;
+  /** Network transport (default platform `fetch`). */
+  fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_REGISTRY = "https://registry.npmjs.org";
+
+export class RegistryClient {
+  private registry: string;
+  private fetchImpl?: typeof fetch;
+  private packuments = new Map<string, Packument>();
+
+  constructor(opts: RegistryOptions = {}) {
+    this.registry = (opts.registry ?? DEFAULT_REGISTRY).replace(/\/$/, "");
+    this.fetchImpl = opts.fetchImpl;
+  }
+
+  // Resolve the transport lazily so constructing a client (e.g. inside an
+  // engine that may never install) doesn't require `fetch` to exist yet.
+  private get fetcher(): typeof fetch {
+    const f = this.fetchImpl ?? (typeof fetch !== "undefined" ? fetch : undefined);
+    if (!f) throw new Error("RegistryClient: no fetch transport available for network operations");
+    return f;
+  }
+
+  // `@scope/name` → `@scope%2fname`; plain names pass through.
+  private encodeName(name: string): string {
+    return name.startsWith("@") ? "@" + encodeURIComponent(name.slice(1)) : encodeURIComponent(name);
+  }
+
+  /** Fetch (and memoise) a package's packument. */
+  async packument(name: string): Promise<Packument> {
+    const cached = this.packuments.get(name);
+    if (cached) return cached;
+    const res = await this.fetcher(`${this.registry}/${this.encodeName(name)}`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) throw new Error(`npm: ${name} — registry returned ${res.status} ${res.statusText}`);
+    const doc = (await res.json()) as Packument;
+    this.packuments.set(name, doc);
+    return doc;
+  }
+
+  /** Resolve a `name` + `range`/dist-tag to a concrete version manifest. */
+  async resolve(name: string, range: string): Promise<VersionManifest> {
+    const doc = await this.packument(name);
+    const tags = doc["dist-tags"] ?? {};
+    const wanted = range.trim() === "" ? "*" : range;
+
+    // A dist-tag (e.g. `latest`, `next`) resolves directly to its version.
+    if (tags[wanted]) return this.manifestFor(doc, tags[wanted]);
+
+    const versions = Object.keys(doc.versions);
+    let chosen = maxSatisfying(versions, wanted);
+    // `*`/empty with only-prerelease published → fall to the latest tag.
+    if (!chosen && (wanted === "*" || wanted === "")) chosen = tags.latest ?? null;
+    if (!chosen) throw new Error(`npm: no version of ${name} satisfies '${range}'`);
+    return this.manifestFor(doc, chosen);
+  }
+
+  private manifestFor(doc: Packument, version: string): VersionManifest {
+    const m = doc.versions[version];
+    if (!m) throw new Error(`npm: ${doc.name}@${version} not found in registry`);
+    if (!parseSemver(version)) throw new Error(`npm: ${doc.name}@${version} is not a valid semver`);
+    return m;
+  }
+
+  /** Download a version's tarball bytes (`dist.tarball`). */
+  async tarball(manifest: VersionManifest): Promise<Uint8Array> {
+    const url = manifest.dist?.tarball;
+    if (!url) throw new Error(`npm: ${manifest.name}@${manifest.version} has no tarball`);
+    const res = await this.fetcher(url);
+    if (!res.ok) throw new Error(`npm: tarball ${url} returned ${res.status} ${res.statusText}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+}
