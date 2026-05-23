@@ -28,7 +28,13 @@ export interface VirtualResponse {
   statusCode: number;
   statusMessage: string;
   headers: Record<string, string>;
-  body: Uint8Array;
+  // The body is a stream, not a buffer (P14a). Dispatch resolves the moment the
+  // handler flushes its headers — BEFORE the body finishes — so SSE /
+  // `Transfer-Encoding: chunked` responses stream chunk-by-chunk to the consumer
+  // (the request-proxy, the SW, an `http.request` client) instead of hanging
+  // until `res.end()`. A buffered body becomes a single-chunk stream
+  // (`streamFromBytes`); an empty body an immediately-closed one (`emptyStream`).
+  body: ReadableStream<Uint8Array>;
 }
 
 // A raw (net) server is handed a connecting socket instead of a request.

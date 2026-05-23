@@ -22,6 +22,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { FoundryNodeEngine } from "@/sdk/foundry-node-engine";
+import { collectStream } from "@/helpers/web-stream";
 
 describe("three.js installed + run through FoundryNodeEngine (live npm)", () => {
   it("npm install three → build a Scene + camera → preview the app", async () => {
@@ -112,7 +113,7 @@ describe("three.js installed + run through FoundryNodeEngine (live npm)", () => 
     expect(fp.port()).toBe(5173);
 
     const res = await fp.request(5173, { path: "/" });
-    const html = new TextDecoder().decode(res.body);
+    const html = new TextDecoder().decode(await collectStream(res.body));
     expect(res.statusCode).toBe(200);
     expect(html).toContain("<canvas id=\"webgl\">"); // the three.js mount point
     expect(html).toContain("WebGLRenderer"); // the app's render code is served

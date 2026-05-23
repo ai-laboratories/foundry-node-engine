@@ -13,9 +13,22 @@ import { describe, it, expect } from "vitest";
 import { MemoryVolume } from "@/memory-volume";
 import { ScriptEngine } from "@/script-engine";
 import { proxyForRegistry, previewUrl, type ProxyRequest } from "@/request-proxy";
-import { resolveFetchTarget, createProxyBridge } from "@/service-worker";
+import { resolveFetchTarget, createProxyBridge, type ProxyBridgeMessage } from "@/service-worker";
+import { collectStream } from "@/helpers/web-stream";
 
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+// Drain a streaming proxy-response body into text (P14a).
+const text = (res: { body: ReadableStream<Uint8Array> }) => collectStream(res.body).then(dec);
+
+// Reassemble the bridge's head→chunk*→end message stream into a status + body
+// (exactly what the SW does to build its streaming Response).
+function reassemble(posted: ProxyBridgeMessage[]): { statusCode: number; body: string } {
+  const head = posted.find((m) => m.type === "head");
+  if (!head || head.type !== "head") throw new Error("no head message");
+  const chunks = posted.filter((m): m is Extract<ProxyBridgeMessage, { type: "chunk" }> => m.type === "chunk");
+  const body = chunks.map((c) => dec(c.chunk)).join("");
+  return { statusCode: head.res.statusCode, body };
+}
 
 const SERVER = `
   const http = require('http');
@@ -46,8 +59,9 @@ describe("preview round-trip through the proxy", () => {
     const proxy = proxyForRegistry(engine.getServerRegistry());
     const res = await proxy.handle({ method: "GET", url: previewUrl(3000, "/"), headers: {}, body: new Uint8Array(0) });
     expect(res.statusCode).toBe(200);
-    expect(dec(res.body)).toContain("<title>App</title>");
-    expect(dec(res.body)).toContain("data-fp-preview"); // injected
+    const html = await text(res);
+    expect(html).toContain("<title>App</title>");
+    expect(html).toContain("data-fp-preview"); // injected
   });
 
   it("client-affinity rewriting routes an absolute /api path to the server", async () => {
@@ -60,16 +74,20 @@ describe("preview round-trip through the proxy", () => {
 
     const res = await proxy.handle({ method: "GET", url: target!, headers: {}, body: new Uint8Array(0) });
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(dec(res.body))).toEqual({ pong: true });
+    expect(JSON.parse(await text(res))).toEqual({ pong: true });
   });
 
-  it("the page-side bridge answers an SW request message", async () => {
+  it("the page-side bridge streams an SW request message back as head→chunk→end", async () => {
     const engine = bootServer();
     const bridge = createProxyBridge(proxyForRegistry(engine.getServerRegistry()));
-    const posted: Array<{ id: number; res: { statusCode: number; body: Uint8Array } }> = [];
+    const posted: ProxyBridgeMessage[] = [];
     const req: ProxyRequest = { method: "GET", url: previewUrl(3000, "/api/ping"), headers: {}, body: new Uint8Array(0) };
-    await bridge({ id: 1, req }, (m) => posted.push(m as { id: number; res: { statusCode: number; body: Uint8Array } }));
-    expect(posted[0].res.statusCode).toBe(200);
-    expect(JSON.parse(dec(posted[0].res.body))).toEqual({ pong: true });
+    await bridge({ id: 1, req }, (m) => posted.push(m));
+    // The protocol shape: a head, then ≥1 chunk, then a terminating end.
+    expect(posted[0].type).toBe("head");
+    expect(posted[posted.length - 1].type).toBe("end");
+    const { statusCode, body } = reassemble(posted);
+    expect(statusCode).toBe(200);
+    expect(JSON.parse(body)).toEqual({ pong: true });
   });
 });

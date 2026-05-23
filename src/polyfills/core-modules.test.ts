@@ -6,7 +6,7 @@ import { describe, it, expect, vi } from "vitest";
 import { createProcess } from "@/polyfills/process";
 import * as os from "@/polyfills/os";
 import constants from "@/polyfills/constants";
-import timers from "@/polyfills/timers";
+import { createTimers } from "@/polyfills/timers";
 import * as qs from "@/polyfills/querystring";
 import * as url from "@/polyfills/url";
 import punycode from "@/polyfills/punycode";
@@ -55,6 +55,8 @@ describe("os + constants", () => {
 });
 
 describe("timers", () => {
+  // A no-op keep-alive — keep-alive accounting is covered in timers.test.ts.
+  const timers = createTimers({ _ref: () => {}, _unref: () => {} });
   it("setTimeout/clearTimeout via wrapped handle", async () => {
     const fn = vi.fn();
     const h = timers.setTimeout(fn, 1);

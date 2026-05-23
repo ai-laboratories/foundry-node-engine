@@ -10,11 +10,14 @@ import { createHttps } from "@/polyfills/https";
 import { createNet } from "@/polyfills/net";
 import { createWs } from "@/polyfills/ws";
 import { dns, dgram, tls, http2 } from "@/polyfills/net-stubs";
+import { collectStream } from "@/helpers/web-stream";
 import { MemoryVolume } from "@/memory-volume";
 import { ScriptEngine } from "@/script-engine";
 
 const dec = new TextDecoder();
 const empty = new Uint8Array();
+// Drain a streaming VirtualResponse body into text (P14a: bodies are streams).
+const bodyText = async (res: { body: ReadableStream<Uint8Array> }) => dec.decode(await collectStream(res.body));
 
 describe("http", () => {
   it("server dispatch: handler writes a response", async () => {
@@ -27,7 +30,7 @@ describe("http", () => {
     const resp = await server.dispatch({ method: "GET", url: "/x", headers: {}, body: empty });
     expect(resp.statusCode).toBe(200);
     expect(resp.headers["content-type"]).toBe("text/plain");
-    expect(dec.decode(resp.body)).toBe("hello /x");
+    expect(await bodyText(resp)).toBe("hello /x");
   });
 
   it("http.request to localhost round-trips through the registry", async () => {
@@ -60,7 +63,7 @@ describe("http", () => {
     });
     server.listen(3002);
     const resp = await server.dispatch({ method: "POST", url: "/", headers: {}, body: new TextEncoder().encode("payload") });
-    expect(dec.decode(resp.body)).toBe("got:payload");
+    expect(await bodyText(resp)).toBe("got:payload");
   });
 
   it("EADDRINUSE on a taken port; ECONNREFUSED with no server", async () => {
@@ -84,7 +87,7 @@ describe("https", () => {
     const https = createHttps(createHttp(reg));
     https.createServer({ cert: "ignored" }, (_req: unknown, res: unknown) => (res as { end(s: string): void }).end("secure")).listen(443);
     const resp = await reg.dispatch(443, { method: "GET", url: "/", headers: {}, body: empty });
-    expect(dec.decode(resp.body)).toBe("secure");
+    expect(await bodyText(resp)).toBe("secure");
   });
 });
 
@@ -169,6 +172,6 @@ describe("integration: a server through the engine", () => {
     const resp = await engine.getServerRegistry().dispatch(8080, { method: "GET", url: "/page", headers: {}, body: empty });
     expect(resp.statusCode).toBe(200);
     expect(resp.headers["x-served-by"]).toBe("foundry-node-engine");
-    expect(dec.decode(resp.body)).toBe("ok /page");
+    expect(await bodyText(resp)).toBe("ok /page");
   });
 });

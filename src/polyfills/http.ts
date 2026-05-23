@@ -15,7 +15,10 @@
 import { EventEmitter } from "./events";
 import { Readable } from "./stream";
 import { Buffer } from "./buffer";
+import { emptyStream } from "../helpers/web-stream";
 import type { ServerRegistry, VirtualRequest, VirtualResponse } from "./net/server-registry";
+
+const enc = new TextEncoder();
 
 export const STATUS_CODES: Record<number, string> = {
   200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found",
@@ -40,16 +43,28 @@ export function createHttp(registry: ServerRegistry) {
     headers: Record<string, string> = {};
   }
 
-  /** The response a server handler writes (`res.writeHead`/`write`/`end`). */
+  /** The response a server handler writes (`res.writeHead`/`write`/`end`).
+   *
+   *  STREAMING (P14a): the body is a `ReadableStream` fed by `write()`/`end()`,
+   *  and dispatch resolves the moment headers are flushed (the first
+   *  `writeHead`/`write`/`end`) — NOT on `end()`. So a handler that sets
+   *  `text/event-stream` and writes events over time streams each event to the
+   *  consumer immediately; before P14a the response only materialised once the
+   *  handler called `end()`, which never happens for SSE (it hangs forever). */
   class ServerResponse extends EventEmitter {
     statusCode = 200;
     statusMessage = "";
     headersSent = false;
     finished = false;
     headers: Record<string, string> = {};
-    chunks: Uint8Array[] = [];
+    // The streaming body + its controller (captured synchronously in the
+    // ReadableStream `start` callback). write() enqueues, end() closes. Native
+    // #private fields keep them off the public type (this class is exported).
+    #body: ReadableStream<Uint8Array>;
+    #controller!: ReadableStreamDefaultController<Uint8Array>;
     constructor(public resolve: (r: VirtualResponse) => void) {
       super();
+      this.#body = new ReadableStream<Uint8Array>({ start: (c) => (this.#controller = c) });
     }
     setHeader(name: string, value: string | number): void {
       this.headers[name.toLowerCase()] = String(value);
@@ -63,29 +78,37 @@ export function createHttp(registry: ServerRegistry) {
     getHeaders(): Record<string, string> {
       return { ...this.headers };
     }
-    writeHead(statusCode: number, statusMessageOrHeaders?: string | Record<string, string>, headers?: Record<string, string>): this {
-      this.statusCode = statusCode;
-      if (typeof statusMessageOrHeaders === "string") this.statusMessage = statusMessageOrHeaders;
-      const h = typeof statusMessageOrHeaders === "object" ? statusMessageOrHeaders : headers;
-      if (h) for (const [k, v] of Object.entries(h)) this.setHeader(k, v as string);
-      this.headersSent = true;
-      return this;
-    }
-    write(chunk: string | Uint8Array): boolean {
-      this.chunks.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
-      return true;
-    }
-    end(chunk?: string | Uint8Array): void {
-      if (this.finished) return;
-      if (chunk) this.write(chunk);
-      this.finished = true;
+    // Flush headers exactly once: resolve the dispatch promise with the LIVE body
+    // stream so the consumer can start reading while the handler keeps writing.
+    #flushHeaders(): void {
+      if (this.headersSent) return;
       this.headersSent = true;
       this.resolve({
         statusCode: this.statusCode,
         statusMessage: this.statusMessage || STATUS_CODES[this.statusCode] || "",
         headers: this.headers,
-        body: Buffer.concat(this.chunks),
+        body: this.#body,
       });
+    }
+    writeHead(statusCode: number, statusMessageOrHeaders?: string | Record<string, string>, headers?: Record<string, string>): this {
+      this.statusCode = statusCode;
+      if (typeof statusMessageOrHeaders === "string") this.statusMessage = statusMessageOrHeaders;
+      const h = typeof statusMessageOrHeaders === "object" ? statusMessageOrHeaders : headers;
+      if (h) for (const [k, v] of Object.entries(h)) this.setHeader(k, v as string);
+      this.#flushHeaders();
+      return this;
+    }
+    write(chunk: string | Uint8Array): boolean {
+      this.#flushHeaders(); // a write before writeHead implicitly sends headers (Node semantics)
+      this.#controller.enqueue(typeof chunk === "string" ? enc.encode(chunk) : chunk);
+      return true;
+    }
+    end(chunk?: string | Uint8Array): void {
+      if (this.finished) return;
+      if (chunk !== undefined && chunk !== null) this.write(chunk);
+      this.#flushHeaders(); // a body-less end() still has to flush (e.g. 204)
+      this.finished = true;
+      this.#controller.close();
       this.emit("finish");
       this.emit("close");
     }
@@ -177,16 +200,17 @@ export function createHttp(registry: ServerRegistry) {
         incoming.headers = res.headers;
         this.cb?.(incoming);
         this.emit("response", incoming);
-        queueMicrotask(() => {
-          if (res.body.length) incoming.push(Buffer.from(res.body));
-          incoming.push(null);
-        });
+        // Pump the streaming response body into the Readable as chunks arrive,
+        // so a client reading an SSE/chunked response gets each chunk live.
+        void pumpStreamToReadable(res.body, incoming);
       } catch (err) {
         this.emit("error", err);
       }
     }
     // Non-localhost requests go through the platform fetch (the CORS proxy in
-    // the browser; direct in Node tests — tests only exercise localhost).
+    // the browser; direct in Node tests — tests only exercise localhost). The
+    // fetch Response's own ReadableStream becomes the VirtualResponse body, so
+    // an external streaming endpoint stays streaming through us.
     async sendExternal(body: Uint8Array): Promise<VirtualResponse> {
       const url = `http://${this.options.hostname}:${this.options.port}${this.options.path}`;
       const resp = await fetch(url, {
@@ -194,11 +218,22 @@ export function createHttp(registry: ServerRegistry) {
         headers: this.options.headers,
         body: body.length ? (body as unknown as BodyInit) : undefined,
       });
-      const buf = new Uint8Array(await resp.arrayBuffer());
       const headers: Record<string, string> = {};
       resp.headers.forEach((v, k) => (headers[k] = v));
-      return { statusCode: resp.status, statusMessage: resp.statusText, headers, body: buf };
+      return { statusCode: resp.status, statusMessage: resp.statusText, headers, body: resp.body ?? emptyStream() };
     }
+  }
+
+  // Read a response stream and `push()` each chunk into a client IncomingMessage
+  // (a Readable), closing it with `push(null)` at end-of-stream.
+  async function pumpStreamToReadable(stream: ReadableStream<Uint8Array>, readable: IncomingMessage): Promise<void> {
+    const reader = stream.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      readable.push(Buffer.from(value));
+    }
+    readable.push(null);
   }
 
   // Parse request() args into a normalised options object.

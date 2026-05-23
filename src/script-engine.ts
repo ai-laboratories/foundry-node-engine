@@ -25,6 +25,7 @@ import { transformSync, needsTransform, loaderForFile } from "./transformer";
 import { getCoreModule, hasCoreModule } from "./polyfills/registry";
 import { registerBuiltins, ENGINE_GLOBALS } from "./polyfills/register-builtins";
 import { createProcess, type FoundryProcess } from "./polyfills/process";
+import { createTimers } from "./polyfills/timers";
 import { createConsole } from "./polyfills/console";
 import { createFs } from "./polyfills/fs";
 import { createChokidar } from "./polyfills/chokidar";
@@ -123,6 +124,13 @@ export class ScriptEngine {
     // The real `process` polyfill (P3), bound to this engine's cwd/env/sinks.
     this.process = createProcess({ cwd: opts.cwd, env: opts.env, onStdout: opts.onStdout, onStderr: opts.onStderr });
     this.engineModules.set("process", this.process);
+    // Per-engine, keep-alive-aware timers (P3). Bound to whatever `this.process`
+    // currently is (it can be swapped by worker-thread-entry) so a pending timer
+    // keeps the RIGHT process alive. Backs both `require('timers')` and the
+    // injected global setTimeout/setInterval below — one implementation.
+    const timers = createTimers({ _ref: () => this.process._ref(), _unref: () => this.process._unref() });
+    this.engineModules.set("timers", timers);
+    this.engineModules.set("timers/promises", timers.promises);
     // fs + watch shims are volume-specific (P4) — build them per engine.
     const fs = createFs(vol, () => this.process.cwd());
     this.engineModules.set("fs", fs);
@@ -252,6 +260,16 @@ export class ScriptEngine {
     // The program's `console` must flow to this engine's stdout/stderr sinks
     // (so spawned processes + the terminal capture it), not devtools.
     this.globals.set("console", createConsole(this.process));
+    // Inject the keep-alive-aware timer globals (same instance as
+    // `require('timers')`). The browser's ambient setTimeout/setInterval don't
+    // ref the process, so a program using the bare globals would otherwise
+    // exit before its first timer fired; these do.
+    this.globals.set("setTimeout", timers.setTimeout);
+    this.globals.set("clearTimeout", timers.clearTimeout);
+    this.globals.set("setInterval", timers.setInterval);
+    this.globals.set("clearInterval", timers.clearInterval);
+    this.globals.set("setImmediate", timers.setImmediate);
+    this.globals.set("clearImmediate", timers.clearImmediate);
   }
 
   /** The engine's `process` (so a process worker can read `exitCode` + listen

@@ -21,10 +21,23 @@
  * functions; `buildServiceWorker()` embeds their source verbatim into the SW
  * script (one implementation, no drift). The Next `/__sw__.js` route (P13)
  * serves `buildServiceWorker()`.
+ *
+ * STREAMING (P14a): the bridge↔SW protocol carries the response body in pieces
+ * over the `MessagePort` — a `head` message (status + headers) the moment the
+ * runtime flushes headers, then a `chunk` message per body chunk, then `end`.
+ * The SW reassembles those into a `ReadableStream` it hands to `new Response`,
+ * so SSE / chunked responses stream to the preview iframe instead of buffering.
  */
 
 import { FP_PREFIX, PREVIEW_PREFIX } from "./request-proxy";
 import type { RequestProxy, ProxyRequest } from "./request-proxy";
+
+/** A message the page-side bridge posts back to the SW for one request `id`:
+ *  the headers (`head`), one body chunk (`chunk`), or end-of-body (`end`). */
+export type ProxyBridgeMessage =
+  | { id: number; type: "head"; res: { statusCode: number; statusMessage: string; headers: Record<string, string> } }
+  | { id: number; type: "chunk"; chunk: Uint8Array }
+  | { id: number; type: "end" };
 
 /**
  * Decide where an in-scope fetch goes. Returns the target path+query to forward
@@ -66,7 +79,7 @@ ${parsePortFromNavigation.toString()}
 // The page transfers a MessagePort on activation; all runtime calls go over it.
 let runtimePort = null;
 let nextId = 1;
-const pending = new Map();           // request id → resolver
+const pending = new Map();           // request id → { onHead, onChunk, onEnd }
 const clientPort = new Map();        // clientId → active preview port
 
 self.addEventListener('install', (e) => { self.skipWaiting(); });
@@ -76,20 +89,32 @@ self.addEventListener('message', (event) => {
   const data = event.data || {};
   if (data.type === 'fp:bind' && event.ports && event.ports[0]) {
     runtimePort = event.ports[0];
+    // The bridge streams each response back as head → chunk* → end (P14a).
     runtimePort.onmessage = (ev) => {
       const m = ev.data || {};
-      const resolve = pending.get(m.id);
-      if (resolve) { pending.delete(m.id); resolve(m.res); }
+      const entry = pending.get(m.id);
+      if (!entry) return;
+      if (m.type === 'head') entry.onHead(m.res);
+      else if (m.type === 'chunk') entry.onChunk(m.chunk);
+      else if (m.type === 'end') { pending.delete(m.id); entry.onEnd(); }
     };
   }
 });
 
+// Send a request to the runtime; resolve once headers arrive with the status +
+// a ReadableStream that the chunk/end messages feed (so the body streams).
 function callRuntime(req) {
   return new Promise((resolve) => {
     if (!runtimePort) { resolve(null); return; }
     const id = nextId++;
-    pending.set(id, resolve);
-    runtimePort.postMessage({ id, req });
+    let controller = null;
+    const stream = new ReadableStream({ start(c) { controller = c; } });
+    pending.set(id, {
+      onHead: (res) => resolve({ res: res, stream: stream }),
+      onChunk: (chunk) => { if (controller) controller.enqueue(chunk); },
+      onEnd: () => { if (controller) controller.close(); },
+    });
+    runtimePort.postMessage({ id: id, req: req });
   });
 }
 
@@ -112,9 +137,9 @@ self.addEventListener('fetch', (event) => {
     const buf = ['GET', 'HEAD'].includes(event.request.method) ? new Uint8Array(0) : new Uint8Array(await event.request.arrayBuffer());
     const headers = {};
     event.request.headers.forEach((v, k) => { headers[k] = v; });
-    const res = await callRuntime({ method: event.request.method, url: target, headers, body: buf });
-    if (!res) return new Response('FoundryNodeEngine runtime not connected', { status: 503 });
-    return new Response(res.body, { status: res.statusCode, statusText: res.statusMessage, headers: res.headers });
+    const out = await callRuntime({ method: event.request.method, url: target, headers, body: buf });
+    if (!out) return new Response('FoundryNodeEngine runtime not connected', { status: 503 });
+    return new Response(out.stream, { status: out.res.statusCode, statusText: out.res.statusMessage, headers: out.res.headers });
   })());
 });
 `;
@@ -122,12 +147,23 @@ self.addEventListener('fetch', (event) => {
 
 /**
  * Page-side bridge: handle one `{ id, req }` message from the service worker by
- * routing it through the `RequestProxy` and posting `{ id, res }` back. The page
+ * routing it through the `RequestProxy` and streaming the reply back. The page
  * wires this onto its end of the `MessagePort` it transferred to the SW.
+ *
+ * It posts a `head` message as soon as the runtime flushes headers (which, for a
+ * non-HTML response, is BEFORE the body completes), then one `chunk` per body
+ * chunk, then `end` — so the SW can reconstruct a streaming `Response`.
  */
-export function createProxyBridge(proxy: RequestProxy): (data: { id: number; req: ProxyRequest }, post: (msg: { id: number; res: unknown }) => void) => Promise<void> {
+export function createProxyBridge(proxy: RequestProxy): (data: { id: number; req: ProxyRequest }, post: (msg: ProxyBridgeMessage) => void) => Promise<void> {
   return async (data, post) => {
     const res = await proxy.handle(data.req);
-    post({ id: data.id, res });
+    post({ id: data.id, type: "head", res: { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers } });
+    const reader = res.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      post({ id: data.id, type: "chunk", chunk: value });
+    }
+    post({ id: data.id, type: "end" });
   };
 }

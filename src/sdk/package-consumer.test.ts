@@ -20,7 +20,7 @@
  */
 import { describe, it, expect } from "vitest";
 import * as pkg from "foundry-node-engine";
-import { FoundryNodeEngine, MemoryVolume, ScriptEngine, Shell, studioHeaderRules, canUseSyncChannel } from "foundry-node-engine";
+import { FoundryNodeEngine, MemoryVolume, ScriptEngine, Shell, studioHeaderRules, canUseSyncChannel, collectStream } from "foundry-node-engine";
 
 describe("foundry-node-engine package — public API surface (built dist)", () => {
   it("exposes the documented public exports", () => {
@@ -103,7 +103,7 @@ describe("foundry-node-engine package — three.js install + scene + preview (li
     expect(fp.port()).toBe(4321);
 
     const res = await fp.request(4321, { path: "/" });
-    const html = new TextDecoder().decode(res.body);
+    const html = new TextDecoder().decode(await collectStream(res.body));
     expect(res.statusCode).toBe(200);
     expect(html).toContain('<canvas id="c">');
     expect(html).toContain("WebGLRenderer");

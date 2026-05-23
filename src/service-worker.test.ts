@@ -8,6 +8,7 @@ import {
   parsePortFromNavigation,
   buildServiceWorker,
   createProxyBridge,
+  type ProxyBridgeMessage,
 } from "@/service-worker";
 import { RequestProxy, previewUrl, type ProxyRequest } from "@/request-proxy";
 
@@ -49,6 +50,13 @@ describe("buildServiceWorker", () => {
     expect(src).toContain("function parsePortFromNavigation");
     expect(src).toContain('"/__fp__/p"'); // PREVIEW_PREFIX literal baked in
   });
+  it("reconstructs a streaming Response from the head/chunk/end protocol (P14a)", () => {
+    expect(src).toContain("new ReadableStream"); // body stream rebuilt SW-side
+    expect(src).toContain("'head'");
+    expect(src).toContain("'chunk'");
+    expect(src).toContain("'end'");
+    expect(src).toContain("out.stream"); // streamed into new Response
+  });
   it("is syntactically valid JavaScript", () => {
     // new Function compiles (but doesn't run) the body — catches syntax errors,
     // incl. the embedded toString'd functions.
@@ -57,15 +65,18 @@ describe("buildServiceWorker", () => {
 });
 
 describe("createProxyBridge", () => {
-  it("routes an SW message through the proxy and posts the reply back", async () => {
+  it("routes an SW message through the proxy and streams the reply back as head→chunk→end", async () => {
     // A proxy whose registry has no server → a 502 (we only assert the wiring).
     const proxy = new RequestProxy({ resolveRegistry: () => undefined });
     const bridge = createProxyBridge(proxy);
-    const posted: Array<{ id: number; res: unknown }> = [];
+    const posted: ProxyBridgeMessage[] = [];
     const req: ProxyRequest = { method: "GET", url: previewUrl(3000, "/"), headers: {}, body: new Uint8Array(0) };
     await bridge({ id: 7, req }, (msg) => posted.push(msg));
-    expect(posted.length).toBe(1);
-    expect(posted[0].id).toBe(7);
-    expect((posted[0].res as { statusCode: number }).statusCode).toBe(502);
+    // Every message carries the request id; the sequence is head, chunk(s), end.
+    expect(posted.every((m) => m.id === 7)).toBe(true);
+    const head = posted[0];
+    expect(head.type).toBe("head");
+    if (head.type === "head") expect(head.res.statusCode).toBe(502);
+    expect(posted[posted.length - 1].type).toBe("end");
   });
 });

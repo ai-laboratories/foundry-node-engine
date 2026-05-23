@@ -4,6 +4,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { ServerRegistry, type VirtualResponse } from "@/polyfills/net/server-registry";
+import { streamFromBytes, collectStream } from "@/helpers/web-stream";
 import {
   RequestProxy,
   proxyForRegistry,
@@ -18,7 +19,15 @@ import {
 } from "@/request-proxy";
 
 const enc = (s: string) => new TextEncoder().encode(s);
-const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+// Drain a streaming proxy/virtual response body into a string (P14a: bodies are
+// ReadableStreams now, not Uint8Arrays).
+const text = (res: { body: ReadableStream<Uint8Array> }) => collectStream(res.body).then((b) => new TextDecoder().decode(b));
+
+// A fixed-byte VirtualResponse (body wrapped as a single-chunk stream).
+function fixed(statusCode: number, statusMessage: string, headers: Record<string, string>, bytes: Uint8Array): VirtualResponse {
+  return { statusCode, statusMessage, headers, body: streamFromBytes(bytes) };
+}
+
 const reqFor = (url: string, extra: Partial<ProxyRequest> = {}): ProxyRequest => ({ method: "GET", url, headers: {}, body: new Uint8Array(0), ...extra });
 
 // Register a one-shot HTTP server returning a fixed response.
@@ -56,21 +65,22 @@ describe("url helpers", () => {
 
 describe("RequestProxy — preview", () => {
   it("dispatches to the port + injects the client script into HTML", async () => {
-    const reg = registryWith(3000, { statusCode: 200, statusMessage: "OK", headers: { "content-type": "text/html" }, body: enc("<html><head></head><body>hi</body></html>") });
+    const reg = registryWith(3000, fixed(200, "OK", { "content-type": "text/html" }, enc("<html><head></head><body>hi</body></html>")));
     const proxy = proxyForRegistry(reg);
     const res = await proxy.handle(reqFor(previewUrl(3000, "/")));
     expect(res.statusCode).toBe(200);
-    expect(dec(res.body)).toContain("data-fp-preview");
-    expect(dec(res.body)).toContain(PREVIEW_CLIENT_SCRIPT.slice(0, 20));
+    const html = await text(res);
+    expect(html).toContain("data-fp-preview");
+    expect(html).toContain(PREVIEW_CLIENT_SCRIPT.slice(0, 20));
     expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
     // Embeddable in a cross-origin-isolated (COEP) studio page — without this the
     // browser blocks the preview iframe ("refused to connect" / blank).
     expect(res.headers["cross-origin-embedder-policy"]).toBe("require-corp");
   });
   it("leaves non-HTML responses untouched", async () => {
-    const reg = registryWith(3000, { statusCode: 200, statusMessage: "OK", headers: { "content-type": "application/json" }, body: enc('{"ok":true}') });
+    const reg = registryWith(3000, fixed(200, "OK", { "content-type": "application/json" }, enc('{"ok":true}')));
     const res = await proxyForRegistry(reg).handle(reqFor(previewUrl(3000, "/api")));
-    expect(dec(res.body)).toBe('{"ok":true}');
+    expect(await text(res)).toBe('{"ok":true}');
   });
   it("502 when no server listens on the port", async () => {
     const res = await proxyForRegistry(new ServerRegistry()).handle(reqFor(previewUrl(4000, "/")));
@@ -81,10 +91,10 @@ describe("RequestProxy — preview", () => {
     expect(res.statusCode).toBe(404);
   });
   it("request(port) dispatches directly", async () => {
-    const reg = registryWith(8080, { statusCode: 201, statusMessage: "Created", headers: {}, body: enc("done") });
+    const reg = registryWith(8080, fixed(201, "Created", {}, enc("done")));
     const res = await proxyForRegistry(reg).request(8080, { method: "POST", path: "/x" });
     expect(res.statusCode).toBe(201);
-    expect(dec(res.body)).toBe("done");
+    expect(await text(res)).toBe("done");
   });
 });
 
@@ -102,7 +112,7 @@ describe("RequestProxy — CORS proxy", () => {
     const proxy = new RequestProxy({ resolveRegistry: () => undefined, allowedFetchDomains: ["example.com"], fetchImpl: fakeFetch });
     const res = await proxy.handle(reqFor(corsProxyUrl("https://api.example.com/data")));
     expect(res.statusCode).toBe(200);
-    expect(dec(res.body)).toContain("fetched:https://api.example.com/data");
+    expect(await text(res)).toContain("fetched:https://api.example.com/data");
     expect(res.headers["access-control-allow-origin"]).toBe("*");
   });
   it("400 on an invalid target url", async () => {

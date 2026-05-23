@@ -21,7 +21,7 @@
 
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl, collectStream } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
       const status = (t) => (document.getElementById("status").textContent = t);
 
@@ -44,8 +44,11 @@
 
         fp.run("/app/server.js");
         // Sanity-check the server directly (no SW needed) before showing the iframe.
+        // `probe.body` is a ReadableStream (P14a) — drain it to bytes with the
+        // engine's `collectStream` helper, then decode.
         const probe = await fp.request(3000, { path: "/api/hello" });
-        status("express listening on :" + fp.port() + " — /api/hello → " + new TextDecoder().decode(probe.body));
+        const probeBytes = await collectStream(probe.body);
+        status("express listening on :" + fp.port() + " — /api/hello → " + new TextDecoder().decode(probeBytes));
         document.getElementById("preview").src = previewUrl(3000, "/");
       } catch (e) {
         status("ERROR: " + (e && e.message));

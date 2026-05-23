@@ -18,6 +18,7 @@ import { buildSync } from "esbuild";
 import { FoundryNodeEngine } from "@/sdk/foundry-node-engine";
 import { createInlineWorker } from "@/threading/inline-worker";
 import { packTarball } from "@/packages/archive-extractor";
+import { collectStream } from "@/helpers/web-stream";
 import type { EngineWorkerFactory } from "@/threading/process-manager";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -91,7 +92,7 @@ describe("FoundryNodeEngine full lifecycle (boot → spawn → install → serve
     // 5. request it through the preview proxy (HTML gets the client script injected).
     const res = await fp.request(8080, { path: "/home" });
     expect(res.statusCode).toBe(200);
-    const html = new TextDecoder().decode(res.body);
+    const html = new TextDecoder().decode(await collectStream(res.body));
     expect(html).toContain("served via installed pkg @ /home");
     expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin"); // embeddable
     expect(html).toContain("<script"); // preview client injected into HTML

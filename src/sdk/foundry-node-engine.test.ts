@@ -12,6 +12,7 @@ import { describe, it, expect } from "vitest";
 import { FoundryNodeEngine } from "@/sdk/foundry-node-engine";
 import { MemorySnapshotStore } from "@/sdk/persistence";
 import { packTarball } from "@/packages/archive-extractor";
+import { collectStream } from "@/helpers/web-stream";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const REG = "https://registry.test";
@@ -67,7 +68,7 @@ describe("FoundryNodeEngine runtime", () => {
     expect(fp.ports()).toContain(3000);
     const res = await fp.request(3000, { path: "/hello" });
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(new TextDecoder().decode(res.body))).toEqual({ ok: true, path: "/hello" });
+    expect(JSON.parse(new TextDecoder().decode(await collectStream(res.body)))).toEqual({ ok: true, path: "/hello" });
   });
 
   it("installs a package over the registry, then a script can require it", async () => {

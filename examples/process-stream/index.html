@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — streaming process output</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
+      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 280px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
+      .stdout { color: #a8e6a3; } .info { color: #7cf; } .dim { color: #567; }
+    </style>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — streaming process output (P14a)</h1>
+    <p>Spawns a real <code>node</code> process that prints one line every 400&nbsp;ms, then exits. We read <code>proc.output</code> — a <code>ReadableStream&lt;string&gt;</code> (WebContainer <code>WebContainerProcess.output</code> parity) — and append each chunk the instant it arrives, <b>before</b> the process exits. Each row's clock-time shows it streamed live, not buffered.</p>
+    <div id="out"></div>
+
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker } from "/dist/browser.js";
+      const el = document.getElementById("out");
+      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+      const clock = () => new Date().toLocaleTimeString([], { hour12: false }) + "." + String(Date.now() % 1000).padStart(3, "0");
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({ engineWorkerFactory: () => createInlineWorker(engineWorkerSrc) });
+
+        // A process that emits over TIME (not all at once), so streaming is visible.
+        fp.fs.writeFileSync(
+          "/app/emit.js",
+          `let n = 0;
+           const timer = setInterval(() => {
+             n += 1;
+             console.log('tick ' + n + ' from pid ' + process.pid);
+             if (n >= 6) { clearInterval(timer); process.exit(0); }
+           }, 400);`,
+        );
+
+        log("$ node emit.js   (reading proc.output as a stream)", "info");
+        const proc = fp.spawn("node", ["emit.js"]);
+
+        // Consume the streaming surface directly — each read resolves as a chunk
+        // arrives, while the process is still running.
+        const reader = proc.output.getReader();
+        (async () => {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            log("[" + clock() + "] " + String(value).replace(/\n$/, ""), "stdout");
+          }
+        })();
+
+        const code = await proc.completion;
+        log("\nprocess exited with code " + code + " — stream closed", "info");
+      } catch (e) {
+        log("ERROR: " + (e && e.message), "info");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

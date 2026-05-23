@@ -21,7 +21,6 @@ import stringDecoderPolyfill from "./string_decoder";
 import utilPolyfill from "./util";
 import osPolyfill from "./os";
 import constantsPolyfill from "./constants";
-import timersPolyfill from "./timers";
 import * as querystringPolyfill from "./querystring";
 import urlPolyfill from "./url";
 import punycodePolyfill from "./punycode";
@@ -66,7 +65,8 @@ export function registerBuiltins(): void {
   registerCoreModule("util/types", utilPolyfill.types);
   registerCoreModule("os", osPolyfill);
   registerCoreModule("constants", constantsPolyfill);
-  registerCoreModule(["timers", "timers/promises"], timersPolyfill);
+  // `timers` / `timers/promises` are PER-ENGINE (keep-alive-bound to the
+  // engine's process) — wired in ScriptEngine via createTimers, not here.
   registerCoreModule("querystring", querystringPolyfill);
   registerCoreModule("url", urlPolyfill);
   registerCoreModule("punycode", punycodePolyfill);

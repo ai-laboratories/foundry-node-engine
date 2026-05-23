@@ -21,6 +21,7 @@
 
 import type { ServerRegistry, VirtualResponse } from "./polyfills/net/server-registry";
 import { resolveFetch } from "./helpers/fetch";
+import { streamFromBytes, collectStream, emptyStream } from "./helpers/web-stream";
 
 /** URL namespace the service worker + proxy share. */
 export const FP_PREFIX = "/__fp__";
@@ -36,15 +37,18 @@ export interface ProxyRequest {
   body: Uint8Array;
 }
 
-/** The response the SW turns back into a `Response`. */
+/** The response the SW turns back into a `Response`. The body is a stream
+ *  (P14a): preview responses other than HTML (JSON, SSE, chunked, binary) flow
+ *  through chunk-by-chunk; only HTML is buffered (to inject the client script). */
 export interface ProxyResponse {
   statusCode: number;
   statusMessage: string;
   headers: Record<string, string>;
-  body: Uint8Array;
+  body: ReadableStream<Uint8Array>;
 }
 
 const enc = new TextEncoder();
+const dec = new TextDecoder();
 
 /** Build a preview URL for `port` (what the iframe `src` points at). */
 export function previewUrl(port: number, path = "/"): string {
@@ -123,7 +127,7 @@ export interface RequestProxyOptions {
 }
 
 function errorResponse(code: number, message: string): ProxyResponse {
-  return { statusCode: code, statusMessage: message, headers: { "content-type": "text/plain" }, body: enc.encode(message) };
+  return { statusCode: code, statusMessage: message, headers: { "content-type": "text/plain" }, body: streamFromBytes(enc.encode(message)) };
 }
 
 export class RequestProxy {
@@ -169,11 +173,17 @@ export class RequestProxy {
     }
     const headers = { ...res.headers };
     const ct = headers["content-type"] ?? headers["Content-Type"] ?? "";
-    let body = res.body;
+    let body: ReadableStream<Uint8Array>;
     if (/text\/html/i.test(ct)) {
-      body = enc.encode(injectPreviewScript(new TextDecoder().decode(res.body), this.previewScript));
-      headers["content-type"] = ct;
+      // HTML is a document, not a stream: drain it fully, inject the client
+      // script, and re-emit as a single-chunk stream.
+      const full = await collectStream(res.body);
+      body = streamFromBytes(enc.encode(injectPreviewScript(dec.decode(full), this.previewScript)));
       delete headers["content-length"]; // length changed by the injection
+    } else {
+      // Everything else (JSON, SSE, chunked, binary) streams straight through —
+      // no buffering, so an SSE response reaches the iframe event-by-event.
+      body = res.body;
     }
     // The preview iframe is embedded in a cross-origin-isolated document (the
     // studio page — isolation is REQUIRED for SharedArrayBuffer). Under COEP,
@@ -214,13 +224,14 @@ export class RequestProxy {
       headers: upstreamHeaders,
       body: req.body.length ? (req.body as unknown as BodyInit) : undefined,
     });
-    const buf = new Uint8Array(await resp.arrayBuffer());
     const headers: Record<string, string> = {};
     resp.headers.forEach((v, k) => (headers[k] = v));
     // Make the proxied response embeddable + CORS-readable in the iframe.
     headers["access-control-allow-origin"] = "*";
     headers["cross-origin-resource-policy"] = "cross-origin";
-    return { statusCode: resp.status, statusMessage: resp.statusText, headers, body: buf };
+    // Pass the upstream body stream straight through (a streaming external
+    // endpoint stays streaming); a body-less response gets an empty stream.
+    return { statusCode: resp.status, statusMessage: resp.statusText, headers, body: resp.body ?? emptyStream() };
   }
 
   /** The SDK's `request(port, …)`: dispatch directly to a port's server. */

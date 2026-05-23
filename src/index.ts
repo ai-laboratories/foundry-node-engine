@@ -49,6 +49,9 @@ export type {
   VolumeSnapshotEntry,
 } from "./memory-volume";
 export { bytesToBase64, base64ToBytes } from "./helpers/byte-encoding";
+// P14a — Web-Streams helpers for the streaming HTTP body (a `fp.request()`
+// caller that wants the buffered bytes uses `collectStream`).
+export { streamFromBytes, emptyStream, collectStream } from "./helpers/web-stream";
 
 // P2 — the module system: script engine, transforms, transformer, path, the
 // core-module registry, and the SAB sync-channel.
@@ -192,6 +195,7 @@ export {
 } from "./request-proxy";
 export type { ProxyRequest, ProxyResponse, RequestProxyOptions } from "./request-proxy";
 export { buildServiceWorker, resolveFetchTarget, parsePortFromNavigation, createProxyBridge } from "./service-worker";
+export type { ProxyBridgeMessage } from "./service-worker";
 
 // P13 — host integrations: isolation/SW header policy, the framework-agnostic
 // fetch-server, and the Vite plugin. (The Next `/__sw__.js` route lives at
