@@ -161,7 +161,9 @@ self.addEventListener('message', (event) => {
         return;
       }
       wsClients.set(data.socketId, event.source);
-      runtimePort.postMessage({ type: 'ws:open', socketId: data.socketId, port: port });
+      // Carry the original url (Vite's HMR token + path) + subprotocol so the page
+      // bridge opens an identical in-engine socket (handshake validates the same).
+      runtimePort.postMessage({ type: 'ws:open', socketId: data.socketId, port: port, url: data.url, protocol: data.protocol });
     } else if (data.type === 'ws:send') {
       runtimePort.postMessage({ type: 'ws:send', socketId: data.socketId, data: data.data });
     } else if (data.type === 'ws:close') {

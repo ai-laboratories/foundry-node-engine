@@ -174,4 +174,70 @@ describe("integration: a server through the engine", () => {
     expect(resp.headers["x-served-by"]).toBe("foundry-node-engine");
     expect(await bodyText(resp)).toBe("ok /page");
   });
+
+  it("ws upgrades over an http server's `upgrade` event with subprotocol (Vite HMR pattern)", async () => {
+    const registry = new ServerRegistry();
+    const http = createHttp(registry);
+    const ws = createWs(registry);
+    // Vite-shaped: an http server + a noServer ws server wired to `upgrade`, which
+    // only accepts the 'vite-hmr' subprotocol.
+    const server = http.createServer((_q: unknown, r: { end(s: string): void }) => r.end("ok")) as unknown as { listen(p: number): void; on(e: string, cb: (...a: unknown[]) => void): void };
+    server.listen(5173);
+    const wss = new ws.WebSocketServer({ noServer: true }) as unknown as {
+      on(e: string, cb: (...a: unknown[]) => void): void;
+      emit(e: string, ...a: unknown[]): void;
+      handleUpgrade(req: unknown, sock: unknown, head: unknown, cb: (s: unknown, rq: unknown) => void): void;
+    };
+    let serverProtocol = "";
+    wss.on("connection", (...a: unknown[]) => {
+      const sock = a[0] as { protocol: string; on(e: string, cb: (d: unknown) => void): void; send(d: string): void };
+      serverProtocol = sock.protocol;
+      sock.on("message", (d) => sock.send("echo:" + d));
+    });
+    server.on("upgrade", (...a: unknown[]) => {
+      const [req, socket, head] = a as [{ headers: Record<string, string> }, unknown, unknown];
+      if (req.headers["sec-websocket-protocol"] === "vite-hmr") wss.handleUpgrade(req, socket, head, (s, rq) => wss.emit("connection", s, rq));
+    });
+
+    const client = new ws.WebSocket("ws://localhost:5173/", "vite-hmr") as unknown as { on(e: string, cb: (d: unknown) => void): void; send(d: string): void };
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("no echo")), 2000);
+      client.on("open", () => client.send("hi"));
+      client.on("message", (d) => (clearTimeout(t), resolve(String(d))));
+      client.on("error", (e) => reject(e as Error));
+    });
+    expect(echoed).toBe("echo:hi");
+    expect(serverProtocol).toBe("vite-hmr"); // subprotocol carried through the upgrade
+  });
+
+  it("ws upgrade is refused when no `upgrade` handler accepts (wrong/absent subprotocol)", async () => {
+    const registry = new ServerRegistry();
+    const http = createHttp(registry);
+    const ws = createWs(registry);
+    const server = http.createServer((_q: unknown, r: { end(s: string): void }) => r.end("ok")) as unknown as { listen(p: number): void; on(e: string, cb: (...a: unknown[]) => void): void };
+    server.listen(5173);
+    const wss = new ws.WebSocketServer({ noServer: true }) as unknown as { handleUpgrade(req: unknown, s: unknown, h: unknown, cb: (s: unknown, r: unknown) => void): void };
+    server.on("upgrade", (...a: unknown[]) => {
+      const [req, socket, head] = a as [{ headers: Record<string, string> }, unknown, unknown];
+      if (req.headers["sec-websocket-protocol"] === "vite-hmr") wss.handleUpgrade(req, socket, head, () => {});
+    });
+    const client = new ws.WebSocket("ws://localhost:5173/") as unknown as { on(e: string, cb: (d: unknown) => void): void }; // no subprotocol
+    const err = await new Promise<Error>((resolve) => client.on("error", (e) => resolve(e as Error)));
+    expect((err as { code?: string }).code).toBe("ECONNREFUSED");
+  });
+
+  it("onServerReady fires for HTTP servers only, NOT ws servers (a ws port isn't a previewable page)", async () => {
+    const vol = new MemoryVolume();
+    vol.writeFileSync(
+      "/app/both.js",
+      `const http = require('http'); const { WebSocketServer } = require('ws');
+       new WebSocketServer({ port: 24678 });            // HMR-style ws — must NOT be previewed
+       http.createServer((_q, r) => r.end('ok')).listen(5173); // the app — previewable`,
+    );
+    const ready: number[] = [];
+    const engine = new ScriptEngine(vol, { cwd: "/app", onServerReady: (p) => ready.push(p) });
+    engine.runFile("/app/both.js");
+    await new Promise((r) => setTimeout(r, 10)); // ws server registers on a microtask
+    expect(ready).toEqual([5173]); // only the HTTP port — the ws port (24678) is excluded
+  });
 });

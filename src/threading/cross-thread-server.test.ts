@@ -121,4 +121,36 @@ describe("cross-thread server bridge (P14d)", () => {
     proc.kill();
     await proc.completion;
   });
+
+  it("forwards main-thread file changes into a worker's fs.watch (P14e change feed → HMR)", async () => {
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app", { recursive: true });
+    vol.writeFileSync("/app/watched.txt", "v1");
+    vol.writeFileSync(
+      "/app/w.js",
+      `const fs = require('fs');
+       fs.watch('/app/watched.txt', (event) => process.stdout.write('CHANGED:' + event + '\\n'));
+       process.stdout.write('WATCHING\\n');
+       setInterval(() => {}, 1e9);`, // keep the watcher process alive
+    );
+    const pm = new ProcessManager(vol, workerFactory());
+    const proc = pm.spawn("node", ["/app/w.js"], { cwd: "/app" });
+    let out = "";
+    proc.on("output", (d) => (out += String(d)));
+
+    const until = async (pred: () => boolean, ms = 5000) => {
+      const t0 = Date.now();
+      while (!pred()) {
+        if (Date.now() - t0 > ms) throw new Error("timeout: " + out);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    await until(() => out.includes("WATCHING")); // watcher registered in the worker
+    vol.writeFileSync("/app/watched.txt", "v2"); // main-thread edit
+    await until(() => out.includes("CHANGED")); // forwarded across → worker fs.watch fired
+    expect(out).toContain("CHANGED");
+
+    proc.kill();
+    await proc.completion;
+  });
 });

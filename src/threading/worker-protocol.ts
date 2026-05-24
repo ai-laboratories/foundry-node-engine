@@ -44,7 +44,16 @@ export type MainToWorker =
   // own ServerRegistry). The worker dispatches it locally and streams the reply
   // back via http-head/http-chunk/http-end (same head→chunk→end protocol the SW
   // bridge uses, one thread-boundary deeper).
-  | { type: "http-request"; reqId: number; port: number; req: VirtualRequest };
+  | { type: "http-request"; reqId: number; port: number; req: VirtualRequest }
+  // CROSS-THREAD WEBSOCKET (P14e): an iframe HMR socket reached the main thread's
+  // remote ws proxy; main opens a logical connection `connId` into the worker's ws
+  // server (`ws-open`), forwards iframe→server frames (`ws-send`), and a close.
+  | { type: "ws-open"; connId: number; port: number; url: string; protocol: string }
+  | { type: "ws-send"; connId: number; data: string | Uint8Array }
+  | { type: "ws-close"; connId: number; code: number; reason: string }
+  // VFS CHANGE FEED (P14e): the host forwards each main-thread file change so the
+  // worker's VfsClient can drive fs.watch / the chokidar feed (dev-server HMR).
+  | { type: "vfs-change"; path: string; event: "add" | "change" | "unlink" };
 
 /** Sent from worker → main. */
 export type WorkerToMain =
@@ -62,7 +71,16 @@ export type WorkerToMain =
   | { type: "http-head"; reqId: number; res: { statusCode: number; statusMessage: string; headers: Record<string, string> } }
   | { type: "http-chunk"; reqId: number; chunk: Uint8Array }
   | { type: "http-end"; reqId: number }
-  | { type: "http-error"; reqId: number; message: string };
+  | { type: "http-error"; reqId: number; message: string }
+  // CROSS-THREAD WEBSOCKET (P14e): the worker announces a ws server it started so
+  // main can register a remote ws proxy in ITS registry (HMR reaches it).
+  | { type: "ws-listening"; port: number }
+  | { type: "ws-closed"; port: number }
+  // Per-connection frames flowing worker→main for connection `connId`.
+  | { type: "ws-open-ack"; connId: number }
+  | { type: "ws-msg"; connId: number; data: string | Uint8Array }
+  | { type: "ws-conn-close"; connId: number; code: number; reason: string }
+  | { type: "ws-conn-error"; connId: number; message: string };
 
 /** VFS operations the worker proxies to the main thread over the sync-channel.
  *  Each is `{ op, args }` JSON; the response is the op's return value (or an

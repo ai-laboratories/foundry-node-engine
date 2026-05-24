@@ -141,13 +141,16 @@ export const WEBSOCKET_SHIM = `(function(){
     constructor(url, protocols){
       super();
       this.url = typeof url === 'string' ? url : String(url);
+      // The requested subprotocol (e.g. Vite's 'vite-hmr') — forwarded so the
+      // in-engine upgrade handshake negotiates the same one the server requires.
+      this.__protocol = Array.isArray(protocols) ? (protocols[0] || '') : (protocols || '');
       this.protocol = ''; this.extensions = ''; this.bufferedAmount = 0;
       this.binaryType = 'blob';
       this.readyState = CONNECTING;
       this.onopen = this.onmessage = this.onclose = this.onerror = null;
       this.__id = NS + '-' + (seq++);
       sockets.set(this.__id, this);
-      toSW({ type: 'ws:open', socketId: this.__id, url: this.url });
+      toSW({ type: 'ws:open', socketId: this.__id, url: this.url, protocol: this.__protocol });
     }
     send(data){
       if (this.readyState !== OPEN) throw new DOMException("Failed to execute 'send' on 'WebSocket': still in CONNECTING state.", 'InvalidStateError');

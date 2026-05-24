@@ -28,30 +28,51 @@ export function createWs(registry: ServerRegistry) {
     static readonly CLOSED = CLOSED;
     readyState: number = CONNECTING;
     peer: WebSocket | null = null;
+    protocol = ""; // negotiated subprotocol (e.g. Vite's 'vite-hmr')
+    reqUrl = ""; // the full connect URL (path+query, e.g. Vite's `?token=…`) — carried so a cross-thread bridge can replay it into the worker's upgrade handshake
 
-    // `new WebSocket(url)` (client). Server-side instances are created without
-    // a url by the server when accepting a connection.
-    constructor(url?: string) {
+    // `new WebSocket(url, protocols)` (client). Server-side instances are created
+    // without a url by the server when accepting a connection.
+    constructor(url?: string, protocols?: string | string[]) {
       super();
+      this.protocol = Array.isArray(protocols) ? (protocols[0] ?? "") : (protocols ?? "");
       if (url) this.connectClient(url);
     }
 
     connectClient(url: string): void {
-      const port = Number(new URL(url).port) || 80;
+      const u = new URL(url);
+      const port = Number(u.port) || 80;
       const server = registry.getWsServer(port);
-      if (!server) {
-        queueMicrotask(() => this.emit("error", Object.assign(new Error(`connect ECONNREFUSED ${url}`), { code: "ECONNREFUSED" })));
+      if (server) {
+        const serverSide = new WebSocket();
+        serverSide.protocol = this.protocol;
+        serverSide.reqUrl = url;
+        this.peer = serverSide;
+        serverSide.peer = this;
+        queueMicrotask(() => {
+          this.readyState = OPEN;
+          serverSide.readyState = OPEN;
+          server.acceptWs(serverSide); // server emits 'connection'
+          this.emit("open");
+        });
         return;
       }
-      const serverSide = new WebSocket();
-      this.peer = serverSide;
-      serverSide.peer = this;
-      queueMicrotask(() => {
-        this.readyState = OPEN;
-        serverSide.readyState = OPEN;
-        server.acceptWs(serverSide); // server emits 'connection'
-        this.emit("open");
-      });
+      // No standalone ws server — try the HTTP server's `upgrade` handshake on this
+      // port. Vite HMR rides the http server: `WebSocketServer({ noServer:true })` +
+      // `httpServer.on('upgrade', …)`. Synthesize the upgrade request + a carrier
+      // "socket" holding this client; the http server's `upgrade` handler routes it
+      // to WebSocketServer.handleUpgrade (below), which links us to a server socket.
+      const httpServer = registry.getHttpServer(port) as unknown as { listenerCount?(e: string): number; emit?(e: string, ...a: unknown[]): boolean } | undefined;
+      if (httpServer && typeof httpServer.listenerCount === "function" && httpServer.listenerCount("upgrade") > 0) {
+        const req = { url: u.pathname + u.search, headers: { upgrade: "websocket", connection: "Upgrade", host: `localhost:${port}`, "sec-websocket-protocol": this.protocol } };
+        httpServer.emit!("upgrade", req, { __fpClient: this }, new Uint8Array(0));
+        // If no handler accepted (e.g. subprotocol mismatch) `peer` stays null → refuse.
+        queueMicrotask(() => {
+          if (!this.peer && this.readyState === CONNECTING) this.emit("error", Object.assign(new Error(`ws upgrade refused ${url}`), { code: "ECONNREFUSED" }));
+        });
+        return;
+      }
+      queueMicrotask(() => this.emit("error", Object.assign(new Error(`connect ECONNREFUSED ${url}`), { code: "ECONNREFUSED" })));
     }
 
     send(data: string | Uint8Array): void {
@@ -79,28 +100,63 @@ export function createWs(registry: ServerRegistry) {
     }
   }
 
-  /** `new WebSocketServer({ port })` — emits `connection(ws)` per client. */
+  /** `new WebSocketServer({ port })` — emits `connection(ws)` per client.
+   *
+   *  `{ noServer: true }` (Vite HMR): does NOT bind a port — the owner wires
+   *  `httpServer.on('upgrade', (req, sock, head) => wss.handleUpgrade(...))`, and
+   *  our http-upgrade path (WebSocket.connectClient) drives that handler. */
   class WebSocketServer extends EventEmitter {
     readonly clients = new Set<WebSocket>();
     port: number;
-    constructor(options: { port?: number; server?: { address(): { port: number } | null } } = {}, cb?: () => void) {
+    // `_`-prefixed (public) not `private`: this class is exported, and TS can't emit
+    // a .d.ts for an exported anonymous class with private/protected members (TS4094).
+    _noServer: boolean;
+    constructor(options: { port?: number; noServer?: boolean; server?: { address(): { port: number } | null } } = {}, cb?: () => void) {
       super();
+      this._noServer = !!options.noServer;
       this.port = options.port ?? options.server?.address()?.port ?? 0;
-      registry.listenWs(this.port, {
-        acceptWs: (serverSide) => {
-          const ws = serverSide as WebSocket;
-          this.clients.add(ws);
-          ws.on("close", () => this.clients.delete(ws));
-          this.emit("connection", ws);
-        },
-      }); // registry onListen hook handles keep-alive
+      const track = (ws: WebSocket): void => {
+        this.clients.add(ws);
+        ws.on("close", () => this.clients.delete(ws));
+      };
+      if (!this._noServer) {
+        registry.listenWs(this.port, {
+          acceptWs: (serverSide) => {
+            const ws = serverSide as WebSocket;
+            track(ws);
+            this.emit("connection", ws);
+          },
+        }); // registry onListen hook handles keep-alive
+      }
+      this._track = track;
       queueMicrotask(() => {
         this.emit("listening");
         cb?.();
       });
     }
+    _track!: (ws: WebSocket) => void;
+    /** `ws`'s upgrade entry point. Our loopback carries the connecting client on
+     *  the synthesized `socket` (`__fpClient`); we link it to a fresh server-side
+     *  socket and hand that to `cb` (where the caller emits 'connection'). No real
+     *  WebSocket framing — reuses the in-engine loopback (send→peer.emit). */
+    handleUpgrade(req: { headers?: Record<string, string> }, socket: { __fpClient?: WebSocket }, _head: unknown, cb: (ws: WebSocket, req: unknown) => void): void {
+      const client = socket?.__fpClient;
+      const serverSide = new WebSocket();
+      serverSide.protocol = req?.headers?.["sec-websocket-protocol"] ?? "";
+      if (client) {
+        client.peer = serverSide;
+        serverSide.peer = client;
+      }
+      this._track(serverSide);
+      queueMicrotask(() => {
+        if (client) client.readyState = OPEN;
+        serverSide.readyState = OPEN;
+        cb(serverSide, req); // caller does `wss.emit('connection', ws, req)`
+        if (client) client.emit("open");
+      });
+    }
     close(cb?: () => void): void {
-      registry.close(this.port); // onClose hook unrefs the process
+      if (!this._noServer) registry.close(this.port); // onClose hook unrefs the process
       for (const c of this.clients) c.close();
       this.emit("close");
       cb?.();

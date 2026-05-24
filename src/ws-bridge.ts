@@ -39,7 +39,7 @@ import type { FoundryWs } from "./polyfills/ws";
  *  / `ws:close` / `ws:error`. `socketId` is a globally-unique id minted by the
  *  iframe shim (so two previews never collide). `data` is a text or binary frame. */
 export type WsBridgeMessage =
-  | { type: "ws:open"; socketId: string; port: number }
+  | { type: "ws:open"; socketId: string; port: number; url?: string; protocol?: string }
   | { type: "ws:send"; socketId: string; data: string | Uint8Array }
   | { type: "ws:close"; socketId: string; code: number; reason: string }
   | { type: "ws:open-ack"; socketId: string }
@@ -54,7 +54,7 @@ interface EngineWsSocket {
   close(code?: number, reason?: string): void;
 }
 interface EngineWsCtor {
-  new (url?: string): EngineWsSocket;
+  new (url?: string, protocols?: string | string[]): EngineWsSocket;
 }
 
 /**
@@ -74,10 +74,13 @@ export function createWsBridge(
 
   return (data, post) => {
     if (data.type === "ws:open") {
-      // Open an in-engine client to the resolved port. The SW already did
-      // affinity resolution, so the port is concrete here. A loopback connect to
-      // a port with no `ws` server emits `error` (ECONNREFUSED) → ws:error below.
-      const client = new WebSocketCtor(`ws://localhost:${data.port}`);
+      // Open an in-engine client to the resolved port. Use the ORIGINAL url when
+      // present (preserves Vite's HMR `?token=…` + path) and the subprotocol
+      // ('vite-hmr'), so the in-engine upgrade handshake validates exactly as the
+      // iframe's socket would. A connect to a port with no ws server / upgrade
+      // handler emits `error` (ECONNREFUSED) → ws:error below.
+      const url = data.url ?? `ws://localhost:${data.port}`;
+      const client = new WebSocketCtor(url, data.protocol);
       sockets.set(data.socketId, client);
       client.on("open", () => post({ type: "ws:open-ack", socketId: data.socketId }));
       client.on("message", (frame) => post({ type: "ws:message", socketId: data.socketId, data: frame as string | Uint8Array }));

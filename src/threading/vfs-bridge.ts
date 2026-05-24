@@ -23,6 +23,10 @@ import type { MemoryVolume, FileStat, SystemError } from "../memory-volume";
 import { makeSystemError } from "../memory-volume";
 import { SyncChannelController, serveSyncChannelAsync, encodeText, decodeText, type SyncChannelHandle } from "./sync-channel";
 import { bytesToBase64, base64ToBytes } from "../helpers/byte-encoding";
+import { EventEmitter } from "../polyfills/events";
+
+/** The kind a change feed delivers (matches MemoryVolume's global feed). */
+export type VfsChangeEvent = "add" | "change" | "unlink";
 
 // Wire form of a stat (no methods — rebuilt on the client).
 interface WireStat {
@@ -250,11 +254,54 @@ export class VfsClient {
     this.call("access", [p]);
   }
 
-  // Not proxiable across the worker boundary — loud, no silent no-op (CR7).
-  watch(): never {
-    throw new Error("fs.watch is not available inside a spawned process worker");
+  // ---- change feed (P14e) ----------------------------------------------
+  // A spawned worker can't hold the real volume's event emitters, so the host
+  // forwards every main-thread change here over postMessage; `_deliverChange`
+  // (called by engine-worker) fans it out to the subscribers registered below.
+  // This is what makes a worker-hosted dev server's file watching (Vite HMR) work.
+  private globalCbs = new Set<(path: string, event: VfsChangeEvent) => void>();
+  private pathWatchers: Array<{ path: string; recursive: boolean; emitter: EventEmitter }> = [];
+
+  /** Node-style `fs.watch` over the forwarded feed — returns an FSWatcher. */
+  watch(
+    p: string,
+    optsOrListener?: { recursive?: boolean } | ((event: string, filename: string | null) => void),
+    listener?: (event: string, filename: string | null) => void,
+  ): EventEmitter & { close(): void } {
+    const opts = typeof optsOrListener === "object" && optsOrListener ? optsOrListener : {};
+    const cb = typeof optsOrListener === "function" ? optsOrListener : listener;
+    const emitter = new EventEmitter() as EventEmitter & { close(): void };
+    emitter.close = () => {
+      this.pathWatchers = this.pathWatchers.filter((w) => w.emitter !== emitter);
+    };
+    if (cb) emitter.on("change", cb as (...a: unknown[]) => void);
+    this.pathWatchers.push({ path: this.normalize(p), recursive: !!opts.recursive, emitter });
+    return emitter;
   }
-  onGlobalChange(): never {
-    throw new Error("VFS change feed is not available inside a spawned process worker");
+
+  /** Subscribe to the whole forwarded feed (the chokidar/fsevents shim path). */
+  onGlobalChange(listener: (path: string, event: VfsChangeEvent) => void): () => void {
+    this.globalCbs.add(listener);
+    return () => this.globalCbs.delete(listener);
   }
+
+  /** Called by engine-worker for each `vfs-change` the host forwards. */
+  _deliverChange(path: string, event: VfsChangeEvent): void {
+    for (const cb of [...this.globalCbs]) cb(path, event);
+    const norm = this.normalize(path);
+    const wsEvent = event === "change" ? "change" : "rename"; // Node fs.watch event kinds
+    for (const w of this.pathWatchers) {
+      const isExact = norm === w.path;
+      const isDescendant = norm.startsWith(w.path === "/" ? "/" : w.path + "/");
+      const isDirectChild = norm.slice(0, norm.lastIndexOf("/") || 1) === w.path;
+      if (isExact || (w.recursive ? isDescendant : isDirectChild)) {
+        w.emitter.emit("change", wsEvent, basename(norm));
+      }
+    }
+  }
+}
+
+function basename(p: string): string {
+  const i = p.lastIndexOf("/");
+  return i < 0 ? p : p.slice(i + 1);
 }

@@ -127,9 +127,11 @@ export async function runFramework(cfg) {
     };
     await bindRuntimeToServiceWorker(wire);
 
-    // server-ready fires when the worker's `listen(port)` is mirrored into the
-    // main registry (P14d). Resolve the preview port from it.
-    const serverReady = new Promise((resolve) => fp.on("server-ready", (port) => resolve(port)));
+    // server-ready fires when a worker `listen(port)` is mirrored into the main
+    // registry (P14d). A dev server may open MORE than one http server (e.g. Vite's
+    // HMR ws rides its own http+upgrade server), so wait for the APP's port (cfg.port)
+    // specifically — previewing the HMR port would load a 426 "Upgrade Required".
+    const serverReady = new Promise((resolve) => fp.on("server-ready", (port) => port === cfg.port && resolve(port)));
 
     // The spawned worker needs its own esbuild-wasm — a worker realm has no import
     // map, so pass ABSOLUTE asset URLs in the env; engine-worker points the

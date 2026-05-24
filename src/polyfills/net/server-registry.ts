@@ -93,6 +93,12 @@ export class ServerRegistry {
   getWsServer(port: number): WsServer | undefined {
     return this.ws.get(port);
   }
+  /** The HTTP server on a port, if any. Exposed so the ws layer can drive an
+   *  `upgrade` handshake against it — Vite HMR rides the http server's `upgrade`
+   *  event (via `ws` `WebSocketServer({ noServer:true })`), not a standalone ws server. */
+  getHttpServer(port: number): DispatchableServer | undefined {
+    return this.http.get(port);
+  }
   /** Every listening port (for the SDK / proxy to enumerate previews). */
   ports(): number[] {
     return [...this.http.keys(), ...this.sockets.keys(), ...this.ws.keys()];

@@ -32,6 +32,16 @@ export interface SpawnOptions {
   env?: Record<string, string>;
 }
 
+/** The MAIN-engine server-side ws socket the registry hands to acceptWs — the
+ *  subset the cross-thread bridge drives (send frames in, listen for out + close). */
+interface RemoteWsSocket {
+  on(event: string, cb: (...args: unknown[]) => void): unknown;
+  send(data: string | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  reqUrl?: string; // original connect URL (Vite HMR `?token=…`) to replay in the worker
+  protocol?: string; // negotiated subprotocol ('vite-hmr')
+}
+
 export class ProcessManager {
   private pool: WorkerPool;
   private processes = new Map<number, ProcessHandle>();
@@ -52,6 +62,10 @@ export class ProcessManager {
   // worker's http-head/http-chunk/http-end stream messages.
   private httpPending = new Map<number, { onHead: (res: Omit<VirtualResponse, "body">) => void; onChunk: (c: Uint8Array) => void; onEnd: () => void; onError: (m: string) => void }>();
   private nextReqId = 1;
+  // CROSS-THREAD WEBSOCKET (P14e): the MAIN-engine server-side socket for each live
+  // connection, keyed by connId — frames from the worker's ws server are pushed to it.
+  private wsConns = new Map<number, RemoteWsSocket>();
+  private nextWsConnId = 1;
 
   constructor(
     private vol: MemoryVolume,
@@ -142,9 +156,14 @@ export class ProcessManager {
     // wired. The worker blocks on it; this thread runs the async shell command.
     const execChannel = this.execHost ? createSyncChannel() : undefined;
     const stopExec = this.execHost && execChannel ? startExecHost(this.execHost, execChannel) : null;
+    // VFS CHANGE FEED (P14e): forward every main-thread file change to the worker
+    // so a worker-hosted dev server's file watching (Vite HMR) sees edits. The
+    // worker's VfsClient fans these out to fs.watch / the chokidar feed.
+    const stopVfsFeed = this.vol.onGlobalChange((path, event) => worker.postMessage({ type: "vfs-change", path, event }));
     const stopServers = () => {
       stopVfs();
       stopExec?.();
+      stopVfsFeed();
     };
 
     // A worker that errors is in an unknown state → discard it (don't reuse).
@@ -163,6 +182,9 @@ export class ProcessManager {
         // registry / tear it down; stream replies back into pending dispatches.
         case "server-listening":
           this.registerRemoteServer(worker, msg.port, registeredPorts);
+          // A worker http server may ALSO serve ws via its `upgrade` event (Vite
+          // HMR shares the http port), so mirror a ws proxy on the same port too.
+          this.registerRemoteWsServer(worker, msg.port, registeredPorts);
           return;
         case "server-closed":
           this.unregisterRemoteServer(msg.port, registeredPorts);
@@ -172,6 +194,19 @@ export class ProcessManager {
         case "http-end":
         case "http-error":
           this.handleHttpReply(msg);
+          return;
+        // CROSS-THREAD WEBSOCKET (P14e): mirror the worker's ws server / relay frames.
+        case "ws-listening":
+          this.registerRemoteWsServer(worker, msg.port, registeredPorts);
+          return;
+        case "ws-closed":
+          this.unregisterRemoteServer(msg.port, registeredPorts);
+          return;
+        case "ws-open-ack":
+        case "ws-msg":
+        case "ws-conn-close":
+        case "ws-conn-error":
+          this.handleWsReply(msg);
           return;
         default:
           handle.handleMessage(msg as Parameters<ProcessHandle["handleMessage"]>[0]);
@@ -258,6 +293,48 @@ export class ProcessManager {
     } else {
       this.httpPending.delete(msg.reqId);
       entry.onError(msg.message);
+    }
+  }
+
+  // --- cross-thread WebSocket bridge (P14e) ------------------------------
+
+  // A worker announced a ws server (Vite HMR): register a remote ws server in the
+  // MAIN registry. Its acceptWs fires when the page ws-bridge connects a client to
+  // this port — each connection is then tunnelled into the worker's real ws server.
+  private registerRemoteWsServer(worker: InlineWorkerHandle, port: number, registeredPorts: Set<number>): void {
+    if (!this.serverRegistry) return;
+    this.serverRegistry.listenWs(port, { acceptWs: (serverSide) => this.bridgeWsConnection(worker, port, serverSide as RemoteWsSocket) });
+    registeredPorts.add(port);
+  }
+
+  // Tunnel one accepted ws connection across the worker boundary: open `connId` in
+  // the worker (→ its ws server), forward iframe→server frames, relay closes.
+  private bridgeWsConnection(worker: InlineWorkerHandle, port: number, serverSide: RemoteWsSocket): void {
+    const connId = this.nextWsConnId++;
+    this.wsConns.set(connId, serverSide);
+    // Replay the original URL + subprotocol into the worker so its local upgrade
+    // handshake (Vite HMR) negotiates + token-validates identically.
+    worker.postMessage({ type: "ws-open", connId, port, url: serverSide.reqUrl ?? `ws://localhost:${port}`, protocol: serverSide.protocol ?? "" });
+    serverSide.on("message", (data: unknown) => worker.postMessage({ type: "ws-send", connId, data: data as string | Uint8Array }));
+    serverSide.on("close", (code: unknown, reason: unknown) => {
+      if (!this.wsConns.delete(connId)) return; // already torn down from the worker side
+      worker.postMessage({ type: "ws-close", connId, code: (code as number) ?? 1000, reason: (reason as string) ?? "" });
+    });
+  }
+
+  private handleWsReply(msg: Extract<WorkerToMain, { type: "ws-open-ack" | "ws-msg" | "ws-conn-close" | "ws-conn-error" }>): void {
+    const sock = this.wsConns.get(msg.connId);
+    if (!sock) return;
+    // ws-open-ack: the page-side client already opened optimistically when the main
+    // proxy accepted — nothing to push. ws-msg: server→iframe frame. close/error:
+    // the worker's connection ended → close the main side (→ iframe sees close).
+    if (msg.type === "ws-msg") sock.send(msg.data);
+    else if (msg.type === "ws-conn-close") {
+      this.wsConns.delete(msg.connId);
+      sock.close(msg.code, msg.reason);
+    } else if (msg.type === "ws-conn-error") {
+      this.wsConns.delete(msg.connId);
+      sock.close(1006, msg.message);
     }
   }
 

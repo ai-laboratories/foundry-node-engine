@@ -144,7 +144,10 @@ export class ScriptEngine {
     this.serverRegistry = new ServerRegistry({
       onListen: (port) => {
         this.process._ref();
-        opts.onServerReady?.(port);
+        // onServerReady = "a previewable page server is up", so fire it for HTTP
+        // servers only — NOT ws servers (e.g. Vite's HMR socket on its own port),
+        // which aren't navigable and would point a preview at a 426 "Upgrade Required".
+        if (this.serverRegistry.hasHttp(port)) opts.onServerReady?.(port);
       },
       onClose: () => this.process._unref(),
     });

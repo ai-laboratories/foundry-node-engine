@@ -67,6 +67,9 @@ let exited = false;
 // messages (P14d) can dispatch into the server(s) it's hosting. Re-pointed each
 // `start()` (warm-pool reuse builds a fresh engine per task).
 let currentEngine: ScriptEngine | null = null;
+// The current task's VfsClient — held so forwarded `vfs-change` messages (P14e)
+// can be delivered into its change feed (fs.watch / chokidar → dev-server HMR).
+let currentVfs: VfsClient | null = null;
 
 // Serve one cross-thread preview request: dispatch into the worker engine's own
 // ServerRegistry and stream the reply back (head → chunk* → end), or report a
@@ -93,6 +96,36 @@ async function serveHttpRequest(reqId: number, port: number, req: VirtualRequest
   } finally {
     post({ type: "http-end", reqId });
   }
+}
+
+// CROSS-THREAD WEBSOCKET (P14e): per-connection in-worker ws CLIENTS to the
+// worker's own ws server, keyed by the main-side connId. This mirrors the page
+// `createWsBridge` — the worker opens a loopback ws client (reusing the in-engine
+// ws polyfill), and relays its frames to/from the main thread over the protocol.
+interface WkWsSocket {
+  on(event: string, cb: (...args: unknown[]) => void): unknown;
+  send(data: string | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+}
+const wsClients = new Map<number, WkWsSocket>();
+function openWsConnection(connId: number, port: number, url: string, protocol: string): void {
+  const engine = currentEngine;
+  if (!engine) return post({ type: "ws-conn-error", connId, message: "engine-worker: no engine running" });
+  const WsCtor = engine.getWsModule().WebSocket as unknown as { new (url: string, protocols?: string): WkWsSocket };
+  // Use the replayed URL (Vite HMR token + path) + subprotocol so the worker's
+  // local upgrade handshake against its own http server validates identically.
+  const client = new WsCtor(url || `ws://localhost:${port}`, protocol || undefined);
+  wsClients.set(connId, client);
+  client.on("open", () => post({ type: "ws-open-ack", connId }));
+  client.on("message", (frame) => post({ type: "ws-msg", connId, data: frame as string | Uint8Array }));
+  client.on("close", (code, reason) => {
+    wsClients.delete(connId);
+    post({ type: "ws-conn-close", connId, code: (code as number) ?? 1000, reason: (reason as string) ?? "" });
+  });
+  client.on("error", (err) => {
+    wsClients.delete(connId);
+    post({ type: "ws-conn-error", connId, message: (err as Error)?.message ?? "ws error" });
+  });
 }
 
 // Pristine `globalThis` keys captured BEFORE any task runs. When the warm pool
@@ -187,7 +220,9 @@ function start(config: SpawnConfig): void {
   // VfsClient proxies sync file ops to the main thread's volume. In trace mode it
   // narrates every op (→ before the blocking read, ← after) so a channel stall is
   // visible as the last unmatched `→`.
-  const vol = new VfsClient(vfsHandle, traceOn ? (m) => trace(m) : undefined) as unknown as MemoryVolume;
+  const vfsClient = new VfsClient(vfsHandle, traceOn ? (m) => trace(m) : undefined);
+  currentVfs = vfsClient;
+  const vol = vfsClient as unknown as MemoryVolume;
   const engine = new ScriptEngine(vol, {
     cwd: config.cwd,
     env: config.env,
@@ -213,12 +248,17 @@ function start(config: SpawnConfig): void {
     if (reg.hasHttp(p)) {
       trace("server-listening :" + p);
       post({ type: "server-listening", port: p });
+    } else if (reg.getWsServer(p)) {
+      // A ws server (Vite HMR) — announce it so main mirrors a remote ws proxy (P14e).
+      trace("ws-listening :" + p);
+      post({ type: "ws-listening", port: p });
     }
   };
   reg.hooks.onClose = (p) => {
     prevOnClose?.(p);
-    trace("server-closed :" + p);
+    trace("server/ws-closed :" + p);
     post({ type: "server-closed", port: p });
+    post({ type: "ws-closed", port: p });
   };
 
   // `node file.js` → run the entry file. argv[0]/[1] are node + script.
@@ -266,6 +306,10 @@ function onMessage(raw: unknown): void {
   }
   if (m.type === "start") start(m.config);
   else if (m.type === "http-request") void serveHttpRequest(m.reqId, m.port, m.req);
+  else if (m.type === "ws-open") openWsConnection(m.connId, m.port, m.url, m.protocol);
+  else if (m.type === "ws-send") wsClients.get(m.connId)?.send(m.data);
+  else if (m.type === "ws-close") wsClients.get(m.connId)?.close(m.code, m.reason);
+  else if (m.type === "vfs-change") currentVfs?._deliverChange(m.path, m.event);
   // stdin/signal are handled by the engine's process.stdin (wired in P6+); the
   // worker is terminated by ProcessManager.kill(), so no signal logic here.
 }

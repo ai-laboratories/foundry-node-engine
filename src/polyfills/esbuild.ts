@@ -146,11 +146,16 @@ export function createEsbuild(vol: MemoryVolume, getCwd: () => string, resolveMo
     formatMessages,
     version: "0.28.0",
     async build(options: Record<string, unknown> = {}): Promise<unknown> {
-      const esbuild = await getEsbuild();
       const wantWrite = options.write !== false; // esbuild defaults to write:true
       dbgEsbuild("build() start: " + JSON.stringify(options.entryPoints ?? options.stdin ?? "?"));
-      const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
-      const r = (await keptAlive(() => esbuild.build({ ...options, write: false, plugins }))) as { outputFiles?: Array<{ path: string; contents: Uint8Array }> };
+      // keptAlive wraps getEsbuild TOO: the first call triggers the (slow, ~hundreds
+      // of ms) esbuild-wasm initialize, and a spawned process must stay reffed across
+      // it — else the idle watcher's boot grace elapses mid-init and the worker exits.
+      const r = (await keptAlive(async () => {
+        const esbuild = await getEsbuild();
+        const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
+        return esbuild.build({ ...options, write: false, plugins });
+      })) as { outputFiles?: Array<{ path: string; contents: Uint8Array }> };
       if (wantWrite) persistOutputs(r);
       dbgEsbuild("build() done" + (wantWrite ? ` (persisted ${r.outputFiles?.length ?? 0} files to VFS)` : ""));
       return r;
@@ -159,11 +164,13 @@ export function createEsbuild(vol: MemoryVolume, getCwd: () => string, resolveMo
     // `esbuild.context(...).rebuild()`). Same VFS plugin so it reads the volume,
     // and rebuild() persists its outputs to the VFS (the optimizer's deps).
     async context(options: Record<string, unknown> = {}): Promise<unknown> {
-      const esbuild = await getEsbuild();
       const wantWrite = options.write !== false;
       dbgEsbuild("context() start");
-      const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
-      const ctx = (await esbuild.context({ ...options, write: false, plugins })) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+      const ctx = (await keptAlive(async () => {
+        const esbuild = await getEsbuild(); // reffed across the wasm init (see build())
+        const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
+        return esbuild.context({ ...options, write: false, plugins });
+      })) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       dbgEsbuild("context() done");
       // Wrap rebuild() to keep the process alive across it AND persist the bundled
       // deps to the VFS (esbuild-wasm wrote nothing — see persistOutputs above).
