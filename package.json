@@ -2,7 +2,7 @@
   "name": "foundry-node-engine",
   "version": "0.1.0",
   "description": "FoundryNodeEngine — a clean-room, browser-native Node.js runtime: in-memory VFS, CJS/ESM script engine, ~53 Node polyfills, SharedArrayBuffer worker threading, an in-browser npm installer, a git/npm shell, and service-worker preview routing. The engine behind FlowFoundry's Studio Workbench.",
-  "license": "UNLICENSED",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "private": false,
   "type": "module",
   "sideEffects": false,
@@ -12,12 +12,14 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsup",
