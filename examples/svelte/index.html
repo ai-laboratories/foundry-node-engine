@@ -39,7 +39,25 @@
         "/app/src/App.svelte": "src/App.svelte",
         "/app/dev.js": "dev.js",
       });
-      runFramework({ install: ["vite@^7", "@sveltejs/vite-plugin-svelte@^5", "svelte@^5"], files, entry: "/app/dev.js", port: 5173 });
+      // HMR test: each click rewrites /app/src/App.svelte (host-side). The heading
+      // changes live; the counter survives = HMR. (`<\/script>` escaped so it
+      // doesn't terminate THIS page's module script.)
+      const appSource = (rev) =>
+        "<script>\n" +
+        "  let count = $state(0);\n" +
+        "<\/script>\n\n" +
+        '<div style="font-family: ui-monospace, monospace; padding: 24px">\n' +
+        "  <h2>HMR edit #" + rev + " 🔥 live from the host</h2>\n" +
+        "  <button onclick={() => count++}>count is {count}</button>\n" +
+        "  <p>Heading changed with no reload. Counter surviving = HMR.</p>\n" +
+        "</div>\n";
+      runFramework({
+        install: ["vite@^7", "@sveltejs/vite-plugin-svelte@^5", "svelte@^5"],
+        files,
+        entry: "/app/dev.js",
+        port: 5173,
+        hmr: { file: "/app/src/App.svelte", content: appSource },
+      });
     </script>
   </body>
 </html>

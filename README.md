@@ -44,8 +44,8 @@ await fp.save("my-workspace");     // persist (IndexedDB + LRU)
 `FoundryNodeEngine.boot({ files, workdir, env, swUrl, onServerReady, allowedFetchDomains, registry, fetchImpl, engineWorkerFactory, workerThreadFactory, previewScript, snapshotStore, snapshot })`
 
 - `fp.fs.*` — read/write the VFS
-- `fp.run(entry)` — run an entry in the runtime engine (long-running servers)
-- `fp.spawn('node', [args])` — a real sub-process (worker + shared VFS) → `ProcessHandle`
+- `fp.run(entry)` — run an entry in the runtime engine, in-process (simple long-running servers)
+- `fp.spawn('node', [args])` — a real sub-process (worker + shared VFS) → `ProcessHandle`; a server it hosts is exposed to the preview via the cross-thread bridges (how framework **dev servers** run off the main thread)
 - `fp.install(['pkg'], { dev })` — in-browser npm install
 - `fp.request(port, { path, … })` / `fp.port()` / `fp.ports()` — preview routing
 - `fp.snapshot()` / `fp.restore(snap)` — the portable workspace format

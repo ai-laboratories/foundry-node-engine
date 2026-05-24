@@ -38,7 +38,28 @@
         "/app/src/App.vue": "src/App.vue",
         "/app/dev.js": "dev.js",
       });
-      runFramework({ install: ["vite@^7", "@vitejs/plugin-vue@^5", "vue@^3"], files, entry: "/app/dev.js", port: 5173 });
+      // HMR test: each click rewrites /app/src/App.vue (host-side). The heading
+      // changes live; the counter survives = HMR. (`<\/script>` is escaped so it
+      // doesn't terminate THIS page's module script.)
+      const appSource = (rev) =>
+        "<script setup>\n" +
+        'import { ref } from "vue";\n' +
+        "const n = ref(0);\n" +
+        "<\/script>\n" +
+        "<template>\n" +
+        '  <div style="font-family: ui-monospace, monospace; padding: 24px">\n' +
+        "    <h2>HMR edit #" + rev + " 🔥 live from the host</h2>\n" +
+        '    <button @click="n++">count is {{ n }}</button>\n' +
+        "    <p>Heading changed with no reload. Counter surviving = HMR.</p>\n" +
+        "  </div>\n" +
+        "</template>\n";
+      runFramework({
+        install: ["vite@^7", "@vitejs/plugin-vue@^5", "vue@^3"],
+        files,
+        entry: "/app/dev.js",
+        port: 5173,
+        hmr: { file: "/app/src/App.vue", content: appSource },
+      });
     </script>
   </body>
 </html>

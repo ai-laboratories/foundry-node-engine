@@ -115,5 +115,16 @@ there is no degraded non-SAB mode. The package exports `studioHeaderRules`,
 
 `boot()` is designed to run **inside a Web Worker** (the "runtime worker"): the
 isolated page spawns it, and because it's already off the main thread, the
-engine's blocking sync-channel is legal there. Long-running preview servers run
-in that runtime engine (`fp.run`); `fp.spawn` is for one-shot sub-processes.
+engine's blocking sync-channel is legal there.
+
+A long-running server can run **two ways**: in the runtime engine itself
+(`fp.run` — simple, in-process, fine for a plain server like the `express`
+example), **or in a spawned worker** (`fp.spawn('node', ['dev.js'])`) when it
+needs its own event loop and must not contend with the page — e.g. a **framework
+dev server (Vite + React/Vue/Svelte/Solid)**. A server hosted in a spawned worker
+is exposed back to the preview pipeline by the **cross-thread bridges**: the
+worker announces its HTTP/WebSocket servers, the main thread mirrors remote
+proxies in its registry, and requests/frames stream across the worker boundary
+(file-change events are forwarded too, so the dev server's watcher drives HMR).
+So `fp.spawn` is not only for one-shot sub-processes — it's also how a real dev
+server runs off the main thread. (See the engine's P14c work.)
