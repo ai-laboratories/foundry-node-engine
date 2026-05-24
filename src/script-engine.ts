@@ -36,6 +36,7 @@ import { createHttp } from "./polyfills/http";
 import { createHttps } from "./polyfills/https";
 import { createNet } from "./polyfills/net";
 import { createWs, type FoundryWs } from "./polyfills/ws";
+import { createEsbuild } from "./polyfills/esbuild";
 import { createChildProcess, type FoundryChildProcess } from "./polyfills/child_process";
 import { createWorkerThreads } from "./polyfills/worker_threads";
 import { Shell } from "./shell/shell";
@@ -152,6 +153,22 @@ export class ScriptEngine {
     this.engineModules.set("https", createHttps(http));
     this.engineModules.set("net", createNet(this.serverRegistry));
     this.engineModules.set("ws", createWs(this.serverRegistry));
+    // esbuild (P14c) is per-engine so its `build()` reads files from THIS
+    // volume (it has no real fs in the browser) — what lets Vite's config
+    // bundling resolve `/app/vite.config.*` + relative imports from the VFS.
+    this.engineModules.set(
+      "esbuild",
+      createEsbuild(vol, () => this.process.cwd(), (spec, fromDir) => {
+        // The engine's own resolver (relative + bare node_modules + exports/
+        // imports), so esbuild bundles deps from the VFS. Not-found → null
+        // (esbuild reports it); `core:` markers pass through (→ external).
+        try {
+          return this.resolve(spec, fromDir);
+        } catch {
+          return null;
+        }
+      }),
+    );
     // worker_threads (P14): a real `Worker` runs a VFS module over this volume —
     // the primitive napi-rs v3 addons need. The worker side (parentPort/
     // workerData) is installed by worker-thread-entry via setEngineModule.
@@ -339,6 +356,12 @@ export class ScriptEngine {
   /** Resolve a specifier (from `fromDir`) to an absolute VFS path or a core
    *  builtin marker `core:<name>`. Throws MODULE_NOT_FOUND otherwise. */
   resolve(specifier: string, fromDir = this.process.cwd ? (this.process.cwd as () => string)() : "/"): string {
+    // `file://` URL specifiers (Node's `import(pathToFileURL(x).href)` — Vite
+    // dynamically imports its bundled temp config via a file URL). Decode to the
+    // absolute VFS path (drop the scheme + any `?query`/`#hash`) and resolve it.
+    if (specifier.startsWith("file://")) {
+      specifier = decodeURIComponent(specifier.slice("file://".length).split(/[?#]/)[0]);
+    }
     if (hasCoreModule(specifier)) return `core:${specifier.replace(/^node:/, "")}`;
     if (specifier.startsWith("node:")) {
       throw this.notFound(specifier); // unknown builtin — loud, no fallback

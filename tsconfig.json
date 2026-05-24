@@ -12,6 +12,11 @@
     "skipLibCheck": true,
     "verbatimModuleSyntax": false,
     "types": ["node"],
+    // TS6 derives an implicit `baseUrl` from `paths` and flags it as deprecated
+    // (TS5101). We use `paths` only for the `@/` src alias (resolved relative to
+    // this tsconfig — no explicit baseUrl); acknowledge the 6.0 deprecation so the
+    // dts build passes until paths-without-baseUrl is the only supported form.
+    "ignoreDeprecations": "6.0",
     "paths": {
       "@/*": ["./src/*"]
     }

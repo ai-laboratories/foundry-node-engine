@@ -35,7 +35,6 @@ import readlinePolyfill from "./readline";
 import ttyPolyfill from "./tty";
 import replPolyfill from "./repl";
 import { cluster, inspector, domain, diagnostics_channel, v8, trace_events, sea, quic, test, sqlite } from "./system-stubs";
-import esbuildPolyfill from "./esbuild";
 import rollupPolyfill from "./rollup";
 import rollupParseAstPolyfill from "./rollup-parse-ast";
 import lightningcssPolyfill from "./lightningcss";
@@ -107,8 +106,9 @@ export function registerBuiltins(): void {
   registerCoreModule("quic", quic);
   registerCoreModule("test", test);
   registerCoreModule("sqlite", sqlite);
-  // P8 — bundler adapters the in-runtime build tooling uses.
-  registerCoreModule("esbuild", esbuildPolyfill);
+  // P8 — bundler adapters the in-runtime build tooling uses. NOTE: `esbuild` is
+  // PER-ENGINE (its `build()` reads from the engine's VFS) — wired in
+  // ScriptEngine via createEsbuild, not registered globally here (P14c).
   registerCoreModule("rollup", rollupPolyfill);
   // Vite's dev server imports parseAst/parseAstAsync from this subpath; ours is
   // acorn-backed (ESTree parity) so the installed Rollup's NATIVE parser never

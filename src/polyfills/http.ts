@@ -58,13 +58,15 @@ export function createHttp(registry: ServerRegistry) {
     finished = false;
     headers: Record<string, string> = {};
     // The streaming body + its controller (captured synchronously in the
-    // ReadableStream `start` callback). write() enqueues, end() closes. Native
-    // #private fields keep them off the public type (this class is exported).
-    #body: ReadableStream<Uint8Array>;
-    #controller!: ReadableStreamDefaultController<Uint8Array>;
+    // ReadableStream `start` callback). write() enqueues, end() closes.
+    // Underscore-prefixed pseudo-private (Node's own convention, e.g. `_header`):
+    // this class is exported, and TS can't emit a .d.ts for an anonymous exported
+    // class carrying `#private`/`private` members (TS4094), so these stay public.
+    _body: ReadableStream<Uint8Array>;
+    _controller!: ReadableStreamDefaultController<Uint8Array>;
     constructor(public resolve: (r: VirtualResponse) => void) {
       super();
-      this.#body = new ReadableStream<Uint8Array>({ start: (c) => (this.#controller = c) });
+      this._body = new ReadableStream<Uint8Array>({ start: (c) => (this._controller = c) });
     }
     setHeader(name: string, value: string | number): void {
       this.headers[name.toLowerCase()] = String(value);
@@ -80,14 +82,14 @@ export function createHttp(registry: ServerRegistry) {
     }
     // Flush headers exactly once: resolve the dispatch promise with the LIVE body
     // stream so the consumer can start reading while the handler keeps writing.
-    #flushHeaders(): void {
+    _flushHeaders(): void {
       if (this.headersSent) return;
       this.headersSent = true;
       this.resolve({
         statusCode: this.statusCode,
         statusMessage: this.statusMessage || STATUS_CODES[this.statusCode] || "",
         headers: this.headers,
-        body: this.#body,
+        body: this._body,
       });
     }
     writeHead(statusCode: number, statusMessageOrHeaders?: string | Record<string, string>, headers?: Record<string, string>): this {
@@ -95,20 +97,20 @@ export function createHttp(registry: ServerRegistry) {
       if (typeof statusMessageOrHeaders === "string") this.statusMessage = statusMessageOrHeaders;
       const h = typeof statusMessageOrHeaders === "object" ? statusMessageOrHeaders : headers;
       if (h) for (const [k, v] of Object.entries(h)) this.setHeader(k, v as string);
-      this.#flushHeaders();
+      this._flushHeaders();
       return this;
     }
     write(chunk: string | Uint8Array): boolean {
-      this.#flushHeaders(); // a write before writeHead implicitly sends headers (Node semantics)
-      this.#controller.enqueue(typeof chunk === "string" ? enc.encode(chunk) : chunk);
+      this._flushHeaders(); // a write before writeHead implicitly sends headers (Node semantics)
+      this._controller.enqueue(typeof chunk === "string" ? enc.encode(chunk) : chunk);
       return true;
     }
     end(chunk?: string | Uint8Array): void {
       if (this.finished) return;
       if (chunk !== undefined && chunk !== null) this.write(chunk);
-      this.#flushHeaders(); // a body-less end() still has to flush (e.g. 204)
+      this._flushHeaders(); // a body-less end() still has to flush (e.g. 204)
       this.finished = true;
-      this.#controller.close();
+      this._controller.close();
       this.emit("finish");
       this.emit("close");
     }

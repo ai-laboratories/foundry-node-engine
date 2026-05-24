@@ -15,7 +15,40 @@ import {
   createProxyBridge,
   createWsBridge,
   previewUrl,
+  configureBrowserTransform,
 } from "/dist/browser.js";
+
+// esbuild-wasm is external to the bundle, so tell the transformer where its wasm
+// binary is served (same-origin, by serve.js). The `esbuild-wasm` JS module
+// itself is resolved by the page's import map → `/vendor/esbuild-wasm.js`.
+configureBrowserTransform({ wasmUrl: "/vendor/esbuild.wasm" });
+
+// Bind the runtime to the service worker, and KEEP it bound across the SW's life.
+// Service workers are ephemeral: the browser terminates an idle SW and restarts it
+// for the next event, which nulls its `runtimePort` (the transferred MessagePort
+// dies with the worker). A slow dev-server boot leaves a long idle gap, so by the
+// time the iframe previews, a fresh SW answers 503 ("runtime not connected").
+// We handle this on three triggers, each (re)posting a FRESH port to the current
+// controller (the worker whose `fetch` handler actually serves the iframe):
+//   1. now — the initial bind;
+//   2. `controllerchange` — the controlling worker was swapped;
+//   3. `fp:need-bind` — the restarted SW asks for a port because it has none.
+// `wire(port)` builds the page-side onmessage handler that demuxes ws:*/HTTP.
+async function bindRuntimeToServiceWorker(wire) {
+  await navigator.serviceWorker.ready; // a worker is activating/active by now
+  const bind = () => {
+    const sw = navigator.serviceWorker.controller;
+    if (!sw) return; // not controlled yet — controllerchange will fire and rebind
+    const channel = new MessageChannel();
+    channel.port1.onmessage = wire(channel.port1);
+    sw.postMessage({ type: "fp:bind" }, [channel.port2]);
+  };
+  bind(); // bind the current controller (if any)
+  navigator.serviceWorker.addEventListener("controllerchange", bind);
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data && e.data.type === "fp:need-bind") bind(); // SW restarted → re-arm it
+  });
+}
 
 // Append a status line to the on-page log (and console).
 function makeLog(el) {
@@ -55,19 +88,11 @@ export async function runFramework(cfg) {
     fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
     fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
-    // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge).
-    const proxyBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
-    const wsBridge = createWsBridge(fp.getEngine().getWsModule());
-    const reg = await navigator.serviceWorker.ready;
-    const channel = new MessageChannel();
-    const post = (msg) => channel.port1.postMessage(msg);
-    channel.port1.onmessage = (e) => {
-      const d = e.data || {};
-      if (typeof d.type === "string" && d.type.indexOf("ws:") === 0) wsBridge(d, post);
-      else proxyBridge(d, post);
-    };
-    reg.active.postMessage({ type: "fp:bind" }, [channel.port2]);
-
+    // Install FIRST (a real npm install — can take a while), THEN bind the
+    // service worker right before previewing. Binding the MessagePort is done
+    // late, like the express example: a long install between bind and use can
+    // outlive the bound port if the SW re-activates meanwhile, leaving the SW
+    // with no runtime → the iframe gets a non-happy-path (non-COEP) response.
     setStatus(`npm install ${cfg.install.join(" ")} … (real install — can take a while)`);
     log(`$ npm install ${cfg.install.join(" ")}`, "info");
     const inst = await fp.install(cfg.install);
@@ -78,6 +103,22 @@ export async function runFramework(cfg) {
       return;
     }
     log("✓ install complete", "stdout");
+
+    // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge) and
+    // bind it to the CONTROLLING service worker — rebinding a fresh port if the
+    // controller ever changes. `wire(port)` returns the onmessage handler that
+    // demuxes ws:* frames to the WS bridge and everything else to the HTTP proxy.
+    const proxyBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
+    const wsBridge = createWsBridge(fp.getEngine().getWsModule());
+    const wire = (port) => {
+      const post = (msg) => port.postMessage(msg);
+      return (e) => {
+        const d = e.data || {};
+        if (typeof d.type === "string" && d.type.indexOf("ws:") === 0) wsBridge(d, post);
+        else proxyBridge(d, post);
+      };
+    };
+    await bindRuntimeToServiceWorker(wire);
 
     setStatus("booting the dev server…");
     log(`$ node ${cfg.entry}`, "info");

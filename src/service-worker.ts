@@ -28,6 +28,16 @@
  * The SW reassembles those into a `ReadableStream` it hands to `new Response`,
  * so SSE / chunked responses stream to the preview iframe instead of buffering.
  *
+ * LIVENESS (P14c): service workers are EPHEMERAL — the browser terminates an idle
+ * SW and restarts it for the next event, resetting every module-global. The runtime
+ * `MessagePort` is transferred once and dies with the worker, so a long gap between
+ * bind and first preview request (e.g. a slow Vite boot) leaves the restarted SW
+ * with `runtimePort === null`. Rather than try to keep the SW alive, the SW
+ * RE-ACQUIRES the port on demand: when a fetch needs the runtime and the port is
+ * missing, it posts `fp:need-bind` to its window clients and waits; the page-side
+ * binder answers by transferring a FRESH port (`fp:bind`). This makes preview
+ * robust across arbitrarily long boots and any number of SW restarts.
+ *
  * WEBSOCKETS (P14b): a SW cannot intercept a WebSocket handshake, so the preview
  * iframe's `window.WebSocket` is replaced by a shim (request-proxy.ts
  * `WEBSOCKET_SHIM`) that posts `ws:*` messages to the SW. The SW resolves the
@@ -160,11 +170,34 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Ensure we have a live runtime port, RE-ACQUIRING it if the SW was restarted
+// (which nulls the module-global). Asks every window client to rebind a fresh
+// port and waits up to ~8s for one to arrive. Resolves null if none does.
+let bindRequestedAt = 0;
+function ensureRuntimePort() {
+  if (runtimePort) return Promise.resolve(runtimePort);
+  // Debounce the broadcast — many parallel fetches share one rebind round-trip.
+  const now = Date.now();
+  if (now - bindRequestedAt > 1000) {
+    bindRequestedAt = now;
+    self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then((cs) => {
+      for (const c of cs) c.postMessage({ type: 'fp:need-bind' });
+    });
+  }
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const iv = setInterval(() => {
+      if (runtimePort) { clearInterval(iv); resolve(runtimePort); }
+      else if (Date.now() - started > 8000) { clearInterval(iv); resolve(null); }
+    }, 25);
+  });
+}
+
 // Send a request to the runtime; resolve once headers arrive with the status +
 // a ReadableStream that the chunk/end messages feed (so the body streams).
 function callRuntime(req) {
-  return new Promise((resolve) => {
-    if (!runtimePort) { resolve(null); return; }
+  return ensureRuntimePort().then((port) => new Promise((resolve) => {
+    if (!port) { resolve(null); return; }
     const id = nextId++;
     let controller = null;
     const stream = new ReadableStream({ start(c) { controller = c; } });
@@ -173,8 +206,8 @@ function callRuntime(req) {
       onChunk: (chunk) => { if (controller) controller.enqueue(chunk); },
       onEnd: () => { if (controller) controller.close(); },
     });
-    runtimePort.postMessage({ id: id, req: req });
-  });
+    port.postMessage({ id: id, req: req });
+  }));
 }
 
 self.addEventListener('fetch', (event) => {
@@ -197,8 +230,23 @@ self.addEventListener('fetch', (event) => {
     const headers = {};
     event.request.headers.forEach((v, k) => { headers[k] = v; });
     const out = await callRuntime({ method: event.request.method, url: target, headers, body: buf });
-    if (!out) return new Response('FoundryNodeEngine runtime not connected', { status: 503 });
-    return new Response(out.stream, { status: out.res.statusCode, statusText: out.res.statusMessage, headers: out.res.headers });
+    // Every response the SW returns into a previewed iframe MUST carry COEP — the
+    // parent is cross-origin-isolated, so a frame without it is blocked outright
+    // (even an error page). The happy path already has it (set by the proxy); the
+    // fallback declares it too so a not-yet-connected runtime shows a readable
+    // message instead of a COEP-blocked blank frame.
+    if (!out) {
+      return new Response('FoundryNodeEngine runtime not connected', {
+        status: 503,
+        headers: { 'content-type': 'text/plain', 'cross-origin-embedder-policy': 'require-corp', 'cross-origin-resource-policy': 'cross-origin' },
+      });
+    }
+    // Null-body statuses (101/204/205/304) MUST NOT carry a body — the Response
+    // constructor throws otherwise, rejecting respondWith (Firefox surfaces it as
+    // NS_ERROR_CORRUPTED_CONTENT). Vite serves its immutable .vite/deps/*.js with
+    // strong caching, so a revalidating reload gets a 304 here — pass null body.
+    var nullBody = out.res.statusCode === 101 || out.res.statusCode === 204 || out.res.statusCode === 205 || out.res.statusCode === 304;
+    return new Response(nullBody ? null : out.stream, { status: out.res.statusCode, statusText: out.res.statusMessage, headers: out.res.headers });
   })());
 });
 `;
@@ -212,17 +260,29 @@ self.addEventListener('fetch', (event) => {
  * It posts a `head` message as soon as the runtime flushes headers (which, for a
  * non-HTML response, is BEFORE the body completes), then one `chunk` per body
  * chunk, then `end` — so the SW can reconstruct a streaming `Response`.
+ *
+ * `end` is posted in a `finally`, so even if the body stream errors mid-flight
+ * (e.g. a dev server aborts a 504 "Outdated Optimize Dep" and tears down its
+ * response), the SW always sees end-of-body and closes its `ReadableStream`
+ * cleanly — the iframe gets the status it was given instead of a hung request
+ * (Firefox would otherwise report a SW "unexpected error" / NS_ERROR_CORRUPTED).
  */
 export function createProxyBridge(proxy: RequestProxy): (data: { id: number; req: ProxyRequest }, post: (msg: ProxyBridgeMessage) => void) => Promise<void> {
   return async (data, post) => {
     const res = await proxy.handle(data.req);
     post({ id: data.id, type: "head", res: { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers } });
-    const reader = res.body.getReader();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      post({ id: data.id, type: "chunk", chunk: value });
+    try {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        post({ id: data.id, type: "chunk", chunk: value });
+      }
+    } catch {
+      // Body stream errored after headers were sent — stop streaming; the SW
+      // still gets `end` below and closes the (possibly partial) response.
+    } finally {
+      post({ id: data.id, type: "end" });
     }
-    post({ id: data.id, type: "end" });
   };
 }

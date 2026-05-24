@@ -165,7 +165,12 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
         },
         random_get: (bufPtr, bufLen) => {
           this.refreshMemory();
-          globalThis.crypto.getRandomValues(this.memBytes.subarray(bufPtr, bufPtr + bufLen));
+          // `crypto.getRandomValues` rejects a SharedArrayBuffer-backed view (both
+          // in the lib types and at runtime in browsers), and WASM memory may be
+          // shared — so fill a plain buffer, then copy it into the WASM memory.
+          const rnd = new Uint8Array(bufLen);
+          globalThis.crypto.getRandomValues(rnd);
+          this.memBytes.set(rnd, bufPtr);
           return ok;
         },
         proc_exit: (code) => {

@@ -84,14 +84,52 @@ describe("RequestProxy — preview", () => {
     // browser blocks the preview iframe ("refused to connect" / blank).
     expect(res.headers["cross-origin-embedder-policy"]).toBe("require-corp");
   });
+  it("injects ONE well-formed <script> — the wait-reset code never closes it early", async () => {
+    // Regression: the wait-counter reset prepended to the injected blob must be
+    // RAW JS. A nested </script> would close the single injected <script data-fp-
+    // preview> tag early, leaking the WebSocket shim into the DOM as text (which
+    // breaks HMR + throws "expected expression, got '<'" in the iframe).
+    const reg = registryWith(3000, fixed(200, "OK", { "content-type": "text/html" }, enc("<html><head></head><body>hi</body></html>")));
+    const html = await text(await proxyForRegistry(reg).handle(reqFor(previewUrl(3000, "/"))));
+    const open = html.indexOf("<script data-fp-preview>");
+    expect(open).toBeGreaterThanOrEqual(0);
+    const block = html.slice(open + "<script data-fp-preview>".length);
+    const firstClose = block.indexOf("</script>");
+    const body = block.slice(0, firstClose);
+    // The reset code AND the shim live in the SAME script block (nothing closed it
+    // between them) → the shim's `window.WebSocket = FPWebSocket` is reached.
+    expect(body).toContain("fp:wait:"); // the wait-reset code
+    expect(body).toContain("window.WebSocket = FPWebSocket"); // the shim, same block
+  });
   it("leaves non-HTML responses untouched", async () => {
     const reg = registryWith(3000, fixed(200, "OK", { "content-type": "application/json" }, enc('{"ok":true}')));
     const res = await proxyForRegistry(reg).handle(reqFor(previewUrl(3000, "/api")));
     expect(await text(res)).toBe('{"ok":true}');
   });
-  it("502 when no server listens on the port", async () => {
-    const res = await proxyForRegistry(new ServerRegistry()).handle(reqFor(previewUrl(4000, "/")));
+  it("502 (COEP-carrying) when no server listens — for a subresource/XHR request", async () => {
+    // A non-document request (e.g. a JS/CSS subresource) gets a fast, readable 502.
+    const res = await proxyForRegistry(new ServerRegistry()).handle(
+      reqFor(previewUrl(4000, "/main.js"), { headers: { "sec-fetch-dest": "script" } }),
+    );
     expect(res.statusCode).toBe(502);
+    // The error MUST be COEP-stamped, else the isolated iframe hard-blocks it
+    // (Firefox NS_ERROR_BLOCKED_BY_POLICY) instead of surfacing it / recovering.
+    expect(res.headers["cross-origin-embedder-policy"]).toBe("require-corp");
+    expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+  });
+  it("serves a self-reloading 'starting' page for a DOCUMENT load when the port isn't up", async () => {
+    // The iframe's own navigation (sec-fetch-dest: iframe) hits the dev-server
+    // restart gap — show a COEP-stamped wait page that polls, not a bare 502.
+    const res = await proxyForRegistry(new ServerRegistry()).handle(
+      reqFor(previewUrl(5173, "/"), { headers: { "sec-fetch-dest": "iframe", accept: "text/html" } }),
+    );
+    expect(res.statusCode).toBe(503); // "starting", distinct from a hard 502
+    expect(res.headers["content-type"]).toContain("text/html");
+    expect(res.headers["cross-origin-embedder-policy"]).toBe("require-corp");
+    const html = await text(res);
+    expect(html).toContain("Waiting for the dev server");
+    expect(html).toContain("location.reload()"); // it polls by reloading
+    expect(html).toContain("fp:wait:5173"); // bounded via a per-port attempt counter
   });
   it("404 for an unrecognised route", async () => {
     const res = await proxyForRegistry(new ServerRegistry()).handle(reqFor("/random"));

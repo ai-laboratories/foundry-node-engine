@@ -141,7 +141,11 @@ export function createFs(vol: MemoryVolume, getCwd: () => string) {
     rmSync: (p: PathArg, opts?: { recursive?: boolean; force?: boolean }): void => vol.rmSync(resolve(p), opts),
     renameSync: (from: PathArg, to: PathArg): void => vol.renameSync(resolve(from), resolve(to)),
     copyFileSync: (src: PathArg, dst: PathArg): void => vol.copyFileSync(resolve(src), resolve(dst)),
-    realpathSync: (p: PathArg): string => vol.realpathSync(resolve(p)),
+    // `realpathSync.native` is Node's faster libuv variant; tools alias it
+    // (Vite: `safeRealpathSync = fs.realpathSync.native`). Same behaviour here.
+    realpathSync: Object.assign((p: PathArg): string => vol.realpathSync(resolve(p)), {
+      native: (p: PathArg): string => vol.realpathSync(resolve(p)),
+    }),
     readlinkSync: (p: PathArg): string => vol.readlinkSync(resolve(p)),
     symlinkSync: (target: PathArg, path: PathArg): void => vol.symlinkSync(String(target), resolve(path)),
     linkSync: (existing: PathArg, p: PathArg): void => vol.linkSync(resolve(existing), resolve(p)),

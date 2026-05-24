@@ -34,6 +34,8 @@ browser** for the widest support (SAB + WebGL + service worker).
 | [scss](./scss/) | **P14c** real pure-JS `sass` compiled through the engine (vars/nesting/mixins/`@use`) | ✅ headless |
 | [react](./react/) | **P14c harness** — `npm install vite + react`, boot Vite's dev server, preview (surfaces live status) | browser³ |
 | [vue](./vue/) | **P14c harness** — `npm install vite + vue`, boot Vite's dev server, preview (surfaces live status) | browser³ |
+| [svelte](./svelte/) | **P14c harness** — `npm install vite + svelte`, boot Vite's dev server, preview (surfaces live status) | browser³ |
+| [solid](./solid/) | **P14c harness** — `npm install vite + solid-js`, boot Vite's dev server, preview (surfaces live status) | browser³ |
 | [next](./next/) | **P14c harness** — `npm install next`, boot `next({dev:true})` (long pole; surfaces live status) | browser³ |
 | [nuxt](./nuxt/) | **P14c harness** — `npm install nuxt`, boot Nitro+Vite (heaviest; surfaces live status) | browser³ |
 | [three-app](./three-app/) | `npm install three` → an interactive 3D scene (drag/zoom) rendered live (real WebGL/GPU) | browser |

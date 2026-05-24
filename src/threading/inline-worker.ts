@@ -62,7 +62,7 @@ export function createInlineWorker(source: string, initData?: unknown): InlineWo
     let onErr: ((e: Error) => void) | null = null;
     let onExt: ((code: number) => void) | null = null;
     w.on("message", (m) => onMsg?.(m));
-    w.on("error", (e) => onErr?.(e));
+    w.on("error", (e: unknown) => onErr?.(e as Error)); // node 25 types the error event payload as unknown
     w.on("exit", (c) => onExt?.(c));
     if (initData !== undefined) w.postMessage({ __fpInit: initData });
     return {

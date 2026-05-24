@@ -12,13 +12,26 @@
 
 import { createServer } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
-import { join, extname } from "node:path";
+import { join, extname, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import { buildServiceWorker } from "../dist/index.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url)); // project root
 const port = Number(process.env.PORT) || 4400;
 const SW = buildServiceWorker();
+
+// esbuild-wasm is left external from the browser bundle (a large, lazy peer), so
+// the framework examples load it same-origin: its browser-ESM build (via an
+// import map → `/vendor/esbuild-wasm.js`) and its wasm binary (passed to
+// `configureBrowserTransform({ wasmUrl: '/vendor/esbuild.wasm' })`). Same-origin
+// keeps it clear of the cross-origin-isolation (COEP) restrictions.
+const require = createRequire(import.meta.url);
+const EBW_PKG = join(dirname(require.resolve("esbuild-wasm")), ".."); // → …/esbuild-wasm
+const VENDOR = {
+  "/vendor/esbuild-wasm.js": { file: join(EBW_PKG, "esm", "browser.min.js"), type: "text/javascript" },
+  "/vendor/esbuild.wasm": { file: join(EBW_PKG, "esbuild.wasm"), type: "application/wasm" },
+};
 
 const TYPES = {
   ".html": "text/html",
@@ -44,6 +57,8 @@ const EXAMPLES = [
   "scss",
   "react",
   "vue",
+  "svelte",
+  "solid",
   "next",
   "nuxt",
   "three-app",
@@ -76,6 +91,18 @@ createServer((req, res) => {
     return res.end(SW);
   }
 
+  // esbuild-wasm browser build + wasm binary (same-origin) for the framework
+  // examples — see the VENDOR note above.
+  if (VENDOR[url]) {
+    const { file, type } = VENDOR[url];
+    if (!existsSync(file)) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      return res.end(`esbuild-wasm asset missing: ${file} (run pnpm install)`);
+    }
+    res.writeHead(200, isolation({ "Content-Type": type }));
+    return res.end(readFileSync(file));
+  }
+
   if (url === "/" || url === "/index.html") {
     res.writeHead(200, isolation({ "Content-Type": "text/html" }));
     return res.end(INDEX);
@@ -87,7 +114,10 @@ createServer((req, res) => {
   const abs = join(root, file);
 
   if (!existsSync(abs) || !statSync(abs).isFile()) {
-    res.writeHead(404, { "Content-Type": "text/plain" });
+    // Carry the isolation headers even on 404 — if a previewed-iframe request
+    // ever falls through to the network (e.g. the SW isn't controlling it yet),
+    // the frame still has COEP and isn't blocked outright by the isolated parent.
+    res.writeHead(404, isolation({ "Content-Type": "text/plain" }));
     return res.end(`404 — ${url}`);
   }
   res.writeHead(200, isolation({ "Content-Type": TYPES[extname(abs)] || "application/octet-stream" }));

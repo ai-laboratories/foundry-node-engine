@@ -225,6 +225,54 @@ function errorResponse(code: number, message: string): ProxyResponse {
   return { statusCode: code, statusMessage: message, headers: { "content-type": "text/plain" }, body: streamFromBytes(enc.encode(message)) };
 }
 
+/**
+ * Stamp the cross-origin-isolation headers a previewed-iframe response MUST carry.
+ * The studio page is cross-origin isolated (COEP `require-corp`, needed for
+ * SharedArrayBuffer), so the browser hard-blocks any embedded frame whose response
+ * lacks COEP — even an error page (Firefox: `NS_ERROR_BLOCKED_BY_POLICY`). Applying
+ * this to EVERY preview response (success and error alike) means a 502/504 shows
+ * as readable text and the iframe can reload to recover, instead of going opaque.
+ */
+function isolatePreview(res: ProxyResponse): ProxyResponse {
+  res.headers["cross-origin-resource-policy"] = "cross-origin";
+  res.headers["cross-origin-embedder-policy"] = "require-corp";
+  return res;
+}
+
+/** Does this request look like a top-level document navigation (the iframe load)?
+ *  Such requests accept HTML / declare `sec-fetch-dest: document|iframe`; a JS/CSS
+ *  subresource or XHR does not. Only documents get the auto-reloading wait page. */
+function isDocumentRequest(headers: Record<string, string>): boolean {
+  const h = (k: string) => (headers[k] ?? headers[k.toLowerCase()] ?? "").toLowerCase();
+  const dest = h("sec-fetch-dest");
+  if (dest) return dest === "document" || dest === "iframe" || dest === "frame";
+  return /text\/html/.test(h("accept"));
+}
+
+/**
+ * A "dev server is starting" page for the gap where no server is bound to `port`
+ * yet — a Vite/Next dev server commonly RESTARTS once during boot (config resolve
+ * / first dep-optimize), briefly unregistering its port. A bare 502 there is wrong:
+ * the server is coming up, not absent. This page (COEP-stamped so it renders in the
+ * isolated iframe) polls by reloading, bounded so a genuinely-dead port stops.
+ */
+function previewWaitingPage(port: number): ProxyResponse {
+  const html = `<!doctype html><html><head><meta charset="utf-8">
+<title>FoundryNodeEngine — starting :${port}</title>
+<style>body{font-family:ui-monospace,monospace;background:#10131a;color:#8aa;padding:32px;line-height:1.6}b{color:#7cf}</style></head>
+<body><p>Waiting for the dev server on <b>:${port}</b> to come up… <span id="n"></span></p>
+<script>(function(){var k='fp:wait:${port}',n=(+sessionStorage.getItem(k)||0)+1;
+if(n>40){document.body.innerHTML='<p>Dev server on :${port} did not come up after '+(n-1)+' tries — check the parent page log.</p>';sessionStorage.removeItem(k);return;}
+sessionStorage.setItem(k,n);document.getElementById('n').textContent='(attempt '+n+')';
+setTimeout(function(){location.reload();},800);})();</script></body></html>`;
+  return isolatePreview({
+    statusCode: 503,
+    statusMessage: "Starting",
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    body: streamFromBytes(enc.encode(html)),
+  });
+}
+
 export class RequestProxy {
   private allow: string[];
   private previewScript: string;
@@ -258,13 +306,18 @@ export class RequestProxy {
   private async handlePreview(port: number, path: string, req: ProxyRequest): Promise<ProxyResponse> {
     const registry = this.opts.resolveRegistry(port);
     if (!registry || !registry.hasHttp(port)) {
-      return errorResponse(502, `FoundryNodeEngine preview: no server listening on port ${port}`);
+      // No server bound yet. For the iframe's document load, show a self-reloading
+      // "starting" page (handles the dev-server restart gap); a subresource/XHR
+      // gets a fast, readable, COEP-carrying 502 — the document reload re-fetches it.
+      return isDocumentRequest(req.headers)
+        ? previewWaitingPage(port)
+        : isolatePreview(errorResponse(502, `FoundryNodeEngine preview: no server listening on port ${port}`));
     }
     let res: VirtualResponse;
     try {
       res = await registry.dispatch(port, { method: req.method, url: path, headers: req.headers, body: req.body });
     } catch (e) {
-      return errorResponse(502, `FoundryNodeEngine preview: ${(e as Error).message}`);
+      return isolatePreview(errorResponse(502, `FoundryNodeEngine preview: ${(e as Error).message}`));
     }
     const headers = { ...res.headers };
     const ct = headers["content-type"] ?? headers["Content-Type"] ?? "";
@@ -275,7 +328,12 @@ export class RequestProxy {
       // (P14b) is ALWAYS injected (HMR depends on it), ahead of the replaceable
       // preview script, so `window.WebSocket` is hijacked before app code runs.
       const full = await collectStream(res.body);
-      const script = `${WEBSOCKET_SHIM}\n${this.previewScript}`;
+      // Clear any "starting" wait-counter now that a real document has loaded, so a
+      // later dev-server restart gets a fresh 40-attempt budget. RAW JS (no <script>
+      // tags) — injectPreviewScript wraps the whole blob in one <script>, so a
+      // nested </script> here would close it early and leak the shim into the DOM.
+      const resetWait = `try{for(var i=sessionStorage.length-1;i>=0;i--){var k=sessionStorage.key(i);if(k&&k.indexOf('fp:wait:')===0)sessionStorage.removeItem(k);}}catch(e){}`;
+      const script = `${resetWait}\n${WEBSOCKET_SHIM}\n${this.previewScript}`;
       body = streamFromBytes(enc.encode(injectPreviewScript(dec.decode(full), script)));
       delete headers["content-length"]; // length changed by the injection
     } else {
@@ -283,17 +341,10 @@ export class RequestProxy {
       // no buffering, so an SSE response reaches the iframe event-by-event.
       body = res.body;
     }
-    // The preview iframe is embedded in a cross-origin-isolated document (the
-    // studio page — isolation is REQUIRED for SharedArrayBuffer). Under COEP,
-    // the browser blocks any embedded frame whose response doesn't itself carry
-    // a COEP header. So every proxied preview response declares COEP
-    // `require-corp` (making the iframe embeddable + isolatable) and CORP
-    // `cross-origin` (so the iframe's own subresources — all served through this
-    // proxy — load under that policy). Without these the frame shows a blank
-    // "blocked"/"refused to connect" page.
-    headers["cross-origin-resource-policy"] = "cross-origin";
-    headers["cross-origin-embedder-policy"] = "require-corp";
-    return { statusCode: res.statusCode, statusMessage: res.statusMessage, headers, body };
+    // Every preview response (here AND the error paths above) carries the
+    // cross-origin-isolation headers via isolatePreview — without them the
+    // browser hard-blocks the embedded frame. See isolatePreview's doc comment.
+    return isolatePreview({ statusCode: res.statusCode, statusMessage: res.statusMessage, headers, body });
   }
 
   /** Proxy an external fetch the previewed app made (allowlist-gated). */

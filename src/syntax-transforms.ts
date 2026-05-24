@@ -85,6 +85,13 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
   const mixed = hasDefault && hasNamed; // default + named can't both clobber module.exports
   // Ready-to-emit `exports.X = Y` statements hoisted to the very top (see below).
   const hoisted: string[] = [];
+  // Mark this module as ESM so a CONSUMER's default-import interop
+  // (`m.__esModule ? m.default : m`) picks `.default` rather than the whole
+  // namespace — e.g. `import react from '@vitejs/plugin-react'` (default+named)
+  // must yield the plugin function. Only when the `exports` object is kept
+  // (named/mixed/re-export); a default-only module does `module.exports = X`
+  // (the value itself), which the interop already returns correctly.
+  if (hasNamed) hoisted.push(`Object.defineProperty(exports, "__esModule", { value: true })`);
   // Names of top-level function declarations — these are VALUE-hoisted by JS, so
   // their exports can safely be assigned at the top so a circular importer sees
   // them during a partial load (e.g. bundler chunks that re-export a helper like
