@@ -103,7 +103,14 @@ async function ensureEsbuild(): Promise<void> {
       // bring-up edge; surface where it gets to via the engine's stdout.
       const dbg = dbgEsbuild;
       dbg("import module " + browserModuleUrl);
-      esbuildMod = inWorkerRealm ? await import(/* @vite-ignore */ browserModuleUrl!) : await import("esbuild-wasm");
+      // `esbuild-wasm` is an OPTIONAL, lazily-loaded peer — no bundler should try
+      // to resolve/inline it at build time. Each bundler reads only its own magic
+      // comment and ignores the rest, so we stack all three (Vite / webpack /
+      // Turbopack). The worker-realm branch additionally imports a *variable* URL,
+      // which webpack/Turbopack would otherwise flag as a "critical dependency".
+      esbuildMod = inWorkerRealm
+        ? await import(/* @vite-ignore */ /* webpackIgnore: true */ /* turbopackIgnore: true */ browserModuleUrl!)
+        : await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ "esbuild-wasm");
       try {
         // Use esbuild's native `worker: true` even in a worker realm. esbuild's
         // plugin protocol needs TWO threads: one running the bundle, one servicing
