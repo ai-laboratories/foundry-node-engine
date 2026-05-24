@@ -8,9 +8,13 @@ and napi-rs WASM addons), an in-browser npm installer, and a service-worker
 request proxy for live preview.
 
 It is FlowFoundry's own implementation, written from a behavioural spec — **not**
-a fork of any Commons-Clause project — so it is free to ship inside commercial
-products. It is the engine under **Studio Workbench** (the vibecode IDE) and the
-preview runtime for vibecode-studio apps.
+a fork of any Commons-Clause project. It is the engine under **Studio Workbench**
+(the vibecode IDE) and the preview runtime for vibecode-studio apps.
+
+> **License at a glance:** the source is public and free for **noncommercial**
+> use (personal projects, study, research, evaluation) under the
+> [PolyForm Noncommercial 1.0.0](./LICENSE) license. **Commercial use requires a
+> separate license** — contact FlowFoundry. See [License](#license) below.
 
 ## Install
 
@@ -94,4 +98,9 @@ pnpm typecheck  # tsc --noEmit
 
 ## License
 
-Proprietary — © FlowFoundry. All rights reserved. `UNLICENSED`.
+[**PolyForm Noncommercial License 1.0.0**](./LICENSE) — © FlowFoundry.
+
+The source is public: you may read, download, modify, and use it for any
+**noncommercial** purpose (personal projects, study, research, evaluation,
+nonprofit/educational use). **Any commercial use requires a separate commercial
+license** from FlowFoundry — reach out to arrange one.
