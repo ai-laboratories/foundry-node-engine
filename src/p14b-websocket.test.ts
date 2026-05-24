@@ -33,7 +33,7 @@ import { createWs } from "@/polyfills/ws";
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 describe("resolveWsPort (SW affinity routing for WebSockets)", () => {
-  it("an explicit port in the URL wins", () => {
+  it("an explicit DIFFERENT port in the URL wins (an app's own second server)", () => {
     expect(resolveWsPort("ws://localhost:3000/socket", 5173)).toBe(3000);
     expect(resolveWsPort("wss://example.test:24678/hmr", null)).toBe(24678);
   });
@@ -44,6 +44,18 @@ describe("resolveWsPort (SW affinity routing for WebSockets)", () => {
   it("null when neither an explicit port nor an active port is known", () => {
     expect(resolveWsPort("ws://localhost/socket", null)).toBeNull();
     expect(resolveWsPort("not a url", null)).toBeNull();
+  });
+  it("a ws to the iframe's OWN origin routes to the preview port, not the host port (Vite HMR fix)", () => {
+    // The preview iframe lives at the studio host (e.g. :4400) but is backed by a
+    // dev server on :5173. Vite's HMR client connects same-origin first → :4400,
+    // which is NOT an engine server. selfHost-awareness routes it to :5173 so the
+    // FIRST attempt succeeds (no "Direct websocket connection fallback" error).
+    expect(resolveWsPort("ws://localhost:4400/", 5173, "localhost:4400")).toBe(5173);
+    expect(resolveWsPort("ws://localhost:4400/?token=abc", 5173, "localhost:4400")).toBe(5173);
+    // A genuinely different port is still honoured even with selfHost set.
+    expect(resolveWsPort("ws://localhost:3000/x", 5173, "localhost:4400")).toBe(3000);
+    // The real dev-server port (the old fallback target) still resolves to itself.
+    expect(resolveWsPort("ws://localhost:5173/", 5173, "localhost:4400")).toBe(5173);
   });
 });
 
@@ -74,6 +86,7 @@ describe("WEBSOCKET_SHIM — the injected window.WebSocket interceptor", () => {
     expect(WEBSOCKET_SHIM).toContain("ws:open");
     expect(WEBSOCKET_SHIM).toContain("ws:send");
     expect(WEBSOCKET_SHIM).toContain("binaryType");
+    expect(WEBSOCKET_SHIM).toContain("selfHost: location.host"); // origin-aware HMR routing
   });
   it("is syntactically valid JavaScript", () => {
     expect(() => new Function(WEBSOCKET_SHIM)).not.toThrow();

@@ -150,7 +150,11 @@ export const WEBSOCKET_SHIM = `(function(){
       this.onopen = this.onmessage = this.onclose = this.onerror = null;
       this.__id = NS + '-' + (seq++);
       sockets.set(this.__id, this);
-      toSW({ type: 'ws:open', socketId: this.__id, url: this.url, protocol: this.__protocol });
+      // selfHost = the previewed page's own origin. A ws aimed here (Vite's HMR
+      // client connects same-origin first) routes to the server backing THIS
+      // preview, not the literal host port — so the first attempt succeeds and
+      // Vite never logs its "Direct websocket connection fallback" error.
+      toSW({ type: 'ws:open', socketId: this.__id, url: this.url, protocol: this.__protocol, selfHost: location.host });
     }
     send(data){
       if (this.readyState !== OPEN) throw new DOMException("Failed to execute 'send' on 'WebSocket': still in CONNECTING state.", 'InvalidStateError');

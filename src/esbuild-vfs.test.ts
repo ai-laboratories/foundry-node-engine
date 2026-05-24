@@ -83,6 +83,35 @@ describe("esbuild VFS bridge", () => {
     expect(text).toContain("z"); // the bundle landed on the VFS at /app/out/e.js
   });
 
+  it("executes a node_modules module that ships a `//# sourceMappingURL=` directive (Class A: eval'd code has no URL base — the directive is stripped, execution unaffected)", () => {
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app/node_modules/mappy", { recursive: true });
+    vol.writeFileSync("/app/node_modules/mappy/package.json", JSON.stringify({ name: "mappy", version: "1.0.0", main: "index.js" }));
+    // The published file ends with a relative sourcemap directive (as babel/etc. do).
+    vol.writeFileSync("/app/node_modules/mappy/index.js", `module.exports = { ok: 42 };\n//# sourceMappingURL=index.js.map\n`);
+    vol.writeFileSync("/app/run.js", `module.exports = require('mappy');`);
+    const out = new ScriptEngine(vol, { cwd: "/app" }).runFile("/app/run.js") as { ok: number };
+    expect(out.ok).toBe(42); // ran cleanly with the unreachable directive stripped
+  });
+
+  it("persists the `.js.map` alongside the bundle when sourcemaps are on (Class B: served map resolves, no 404)", async () => {
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app", { recursive: true });
+    vol.writeFileSync("/app/e.js", `export const z = 7;`);
+    vol.writeFileSync(
+      "/app/run.js",
+      `const esbuild = require('esbuild'); const fs = require('fs');
+       module.exports = (async () => {
+         await esbuild.build({ entryPoints: ['/app/e.js'], bundle: true, outfile: '/app/out/e.js', format: 'esm', sourcemap: true });
+         return { js: fs.readFileSync('/app/out/e.js', 'utf8'), hasMap: fs.existsSync('/app/out/e.js.map') };
+       })();`,
+    );
+    const r = await (new ScriptEngine(vol, { cwd: "/app" }).runFile("/app/run.js") as Promise<{ js: string; hasMap: boolean }>);
+    // The bundle advertises a map AND the map was persisted next to it → it resolves.
+    expect(r.js).toContain("sourceMappingURL=e.js.map");
+    expect(r.hasMap).toBe(true);
+  });
+
   it("resolves a TS entry from the VFS (loader picked by extension)", async () => {
     const vol = new MemoryVolume();
     vol.mkdirSync("/app", { recursive: true });

@@ -84,21 +84,29 @@ export function parsePortFromNavigation(pathname: string): number | null {
 /**
  * Resolve the in-engine target port for a previewed iframe's `new WebSocket(url)`
  * (P14b) — the WebSocket analogue of `resolveFetchTarget`'s affinity routing.
- *   - an explicit port in the URL (`ws://localhost:3000/x`) wins;
+ *   - a ws aimed at the iframe's OWN origin (`selfHost`, the studio host:port) →
+ *     the client's active preview port. The host port is NOT an engine server
+ *     (it's `serve.js`'s real origin), so a literal route there fails. Vite's HMR
+ *     client connects same-origin first (→ this case), so resolving it to the
+ *     backing dev-server port is what stops the "Direct websocket connection
+ *     fallback" error (its first attempt now succeeds instead of erroring);
+ *   - otherwise an explicit, DIFFERENT port in the URL (`ws://localhost:3000/x`,
+ *     an app's own second server) wins;
  *   - otherwise the client's active preview port (set on its navigation);
- *   - `null` when neither is known (the SW then rejects with ws:error — no
- *     silent escape to a real network socket; raw external WS is the Egress
- *     Bridge, Stage 3.6).
+ *   - `null` when none is known (the SW then rejects with ws:error — no silent
+ *     escape to a real network socket; raw external WS is the Egress Bridge).
  */
-export function resolveWsPort(wsUrl: string, clientPort: number | null): number | null {
-  let explicit: number | null = null;
+export function resolveWsPort(wsUrl: string, clientPort: number | null, selfHost?: string): number | null {
+  let url: URL | null = null;
   try {
-    explicit = Number(new URL(wsUrl).port) || null;
+    url = new URL(wsUrl);
   } catch {
-    explicit = null;
+    return clientPort; // relative / unparseable → same-origin → the preview port
   }
-  if (explicit !== null) return explicit;
-  return clientPort;
+  // Same origin as the previewed page → "connect to the server backing me".
+  if (selfHost && url.host === selfHost) return clientPort;
+  const explicit = Number(url.port) || null;
+  return explicit !== null ? explicit : clientPort;
 }
 
 /**
@@ -153,7 +161,7 @@ self.addEventListener('message', (event) => {
     if (!runtimePort) return; // no bridge yet — the shim's open will time out
     if (data.type === 'ws:open') {
       const active = clientPort.has(event.source.id) ? clientPort.get(event.source.id) : null;
-      const port = resolveWsPort(data.url, active);
+      const port = resolveWsPort(data.url, active, data.selfHost);
       if (port === null) {
         // No in-engine server to route to — fail loud, never open a real socket.
         event.source.postMessage({ type: 'ws:error', socketId: data.socketId, message: 'FoundryNodeEngine: no preview port for WebSocket ' + data.url });

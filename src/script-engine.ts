@@ -21,6 +21,7 @@
 
 import { MemoryVolume } from "./memory-volume";
 import { isEsModule, esmToCjs, prepareReplCode, topLevelDeclaredNames } from "./syntax-transforms";
+import { stripUnreachableSourceMap } from "./helpers/source-map";
 import { transformSync, needsTransform, loaderForFile } from "./transformer";
 import { getCoreModule, hasCoreModule } from "./polyfills/registry";
 import { registerBuiltins, ENGINE_GLOBALS } from "./polyfills/register-builtins";
@@ -583,6 +584,7 @@ export class ScriptEngine {
 
   // Wrap source in the CJS function scope and run it.
   private execModule(code: string, record: ModuleRecord): void {
+    code = stripUnreachableSourceMap(code);
     const dir = posixPath.dirname(record.filename);
     const module = { exports: record.exports as Record<string, unknown> };
     const require = this.makeRequire(dir);

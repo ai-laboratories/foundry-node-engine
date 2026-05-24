@@ -21,6 +21,10 @@
 import { getEsbuild, transformSync as workerTransformSync, loaderForFile, dbgEsbuild, type Loader } from "../transformer";
 import type { MemoryVolume } from "../memory-volume";
 import * as posixPath from "./path";
+import { stripUnreachableSourceMap, sourceMapTarget } from "../helpers/source-map";
+
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
 interface EsbuildTransformOptions {
   loader?: Loader;
@@ -129,14 +133,28 @@ export function createEsbuild(vol: MemoryVolume, getCwd: () => string, resolveMo
   // the outputs in memory, then persist them to the VFS ourselves when the caller
   // wanted them on disk. This is the standard esbuild-in-browser pattern.
   const persistOutputs = (result: { outputFiles?: Array<{ path: string; contents: Uint8Array }> }): void => {
-    for (const f of result.outputFiles ?? []) {
+    const outputs = result.outputFiles ?? [];
+    // Self-consistency: the dev server serves these files over the preview proxy,
+    // so a JS bundle must not advertise a `//# sourceMappingURL=<map>` whose map we
+    // are NOT also writing — that 404s on every `<file>.js.map`. If the map IS among
+    // the outputs, keep the directive (it resolves); otherwise strip it.
+    const present = new Set(outputs.map((f) => f.path));
+    for (const f of outputs) {
+      let contents = f.contents;
+      if (/\.[cm]?js$/.test(f.path)) {
+        const text = textDecoder.decode(f.contents);
+        const target = sourceMapTarget(text);
+        if (target && !present.has(posixPath.resolve(posixPath.dirname(f.path), target))) {
+          contents = textEncoder.encode(stripUnreachableSourceMap(text));
+        }
+      }
       const dir = posixPath.dirname(f.path);
       try {
         vol.mkdirSync(dir, { recursive: true });
       } catch {
         /* dir exists */
       }
-      vol.writeFileSync(f.path, f.contents);
+      vol.writeFileSync(f.path, contents);
     }
   };
   return {
