@@ -65,6 +65,24 @@ describe("esbuild VFS bridge", () => {
     expect(text).toContain("z");
   });
 
+  it("persists build outputs to the VFS (write:true — esbuild-wasm has no fs; Vite dep-optimizer path)", async () => {
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app", { recursive: true });
+    vol.writeFileSync("/app/e.js", `export const z = 7;`);
+    vol.writeFileSync(
+      "/app/run.js",
+      `const esbuild = require('esbuild'); const fs = require('fs');
+       module.exports = (async () => {
+         // write:true (the default) — esbuild-wasm writes nothing itself, so the
+         // engine must persist the output to the VFS at the requested outfile.
+         await esbuild.build({ entryPoints: ['/app/e.js'], bundle: true, outfile: '/app/out/e.js', format: 'esm' });
+         return fs.readFileSync('/app/out/e.js', 'utf8');
+       })();`,
+    );
+    const text = await (new ScriptEngine(vol, { cwd: "/app" }).runFile("/app/run.js") as Promise<string>);
+    expect(text).toContain("z"); // the bundle landed on the VFS at /app/out/e.js
+  });
+
   it("resolves a TS entry from the VFS (loader picked by extension)", async () => {
     const vol = new MemoryVolume();
     vol.mkdirSync("/app", { recursive: true });

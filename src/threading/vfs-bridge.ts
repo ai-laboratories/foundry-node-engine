@@ -151,14 +151,21 @@ function dispatch(vol: MemoryVolume, op: string, args: unknown[]): unknown {
  */
 export class VfsClient {
   private ctrl: SyncChannelController;
-  constructor(handle: SyncChannelHandle) {
+  // Optional trace sink (worker FULL-VISIBILITY mode). When set, every op is logged
+  // BEFORE the blocking sync read (`→`) and AFTER it returns (`←`), so a stall on
+  // the channel shows the exact op/path with a `→` and no matching `←`.
+  private trace?: (msg: string) => void;
+  constructor(handle: SyncChannelHandle, trace?: (msg: string) => void) {
     this.ctrl = new SyncChannelController(handle);
+    this.trace = trace;
   }
 
   // Send one op and return its decoded value, or throw the preserved error.
   private call(op: string, args: unknown[]): unknown {
+    this.trace?.(`vfs ${op} ${args[0] ?? ""} →`);
     const resBytes = this.ctrl.request(encodeText(JSON.stringify({ op, args })));
     const res = JSON.parse(decodeText(resBytes)) as { v?: unknown; e?: { message: string; code: string } };
+    this.trace?.(`vfs ${op} ${args[0] ?? ""} ←${res.e ? " ERR " + res.e.code : ""}`);
     if (res.e) throw makeSystemError(res.e.code as never, op, String(args[0]));
     return res.v;
   }

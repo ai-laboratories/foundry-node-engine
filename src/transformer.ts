@@ -63,10 +63,30 @@ export function needsTransform(filename: string): boolean {
 // Browser asset URLs, injected at P13. In Node these stay null and esbuild
 // loads its own wasm.
 let browserWasmUrl: string | null = null;
-/** P13 hook: tell the transformer where the bundled esbuild wasm lives in the
- *  browser build. No effect in Node. */
-export function configureBrowserTransform(cfg: { wasmUrl: string }): void {
+// The esbuild-wasm JS MODULE url (P14d). On the page, `esbuild-wasm` is a bare
+// specifier resolved by the import map. A spawned worker realm has NO import map,
+// so when the engine runs in a worker (a dev server off the main thread) it must
+// import esbuild-wasm from an explicit absolute URL instead. Null → bare import.
+let browserModuleUrl: string | null = null;
+/** P13/P14d hook: tell the transformer where the esbuild wasm lives (`wasmUrl`),
+ *  and — for worker realms with no import map — the esbuild-wasm JS module URL
+ *  (`moduleUrl`) to dynamically import. No effect in Node. */
+export function configureBrowserTransform(cfg: { wasmUrl: string; moduleUrl?: string }): void {
   browserWasmUrl = cfg.wasmUrl;
+  if (cfg.moduleUrl) browserModuleUrl = cfg.moduleUrl;
+}
+
+/** Worker-realm-only esbuild lifecycle breadcrumb (bring-up diagnostics). On the
+ *  page (no moduleUrl) it's a no-op so it never adds noise to normal runs. */
+export function dbgEsbuild(m: string): void {
+  if (browserModuleUrl != null) {
+    try {
+      // eslint-disable-next-line no-console
+      console.log("[esbuild] " + m);
+    } catch {
+      /* no console here */
+    }
+  }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -76,9 +96,25 @@ let initPromise: Promise<void> | null = null;
 async function ensureEsbuild(): Promise<void> {
   if (!initPromise) {
     initPromise = (async () => {
-      esbuildMod = await import("esbuild-wasm");
+      // Worker realm → import the module from its absolute URL (no import map);
+      // page → the bare specifier the import map resolves.
+      const inWorkerRealm = browserModuleUrl != null;
+      // Lifecycle breadcrumbs (worker realm only) — esbuild init in a worker is a
+      // bring-up edge; surface where it gets to via the engine's stdout.
+      const dbg = dbgEsbuild;
+      dbg("import module " + browserModuleUrl);
+      esbuildMod = inWorkerRealm ? await import(/* @vite-ignore */ browserModuleUrl!) : await import("esbuild-wasm");
       try {
+        // Use esbuild's native `worker: true` even in a worker realm. esbuild's
+        // plugin protocol needs TWO threads: one running the bundle, one servicing
+        // plugin callbacks. Our VFS plugin's onLoad does a SYNCHRONOUS SAB read, so
+        // running esbuild in-thread (`worker: false`) deadlocks — the single thread
+        // blocks on the read and the bundle can't progress. With its own (nested)
+        // worker, esbuild bundles there while plugin callbacks + sync VFS reads run
+        // on THIS (engine-worker) thread, which is free and awaiting the build.
+        dbg("initialize (wasmURL=" + browserWasmUrl + ")");
         await esbuildMod.initialize(browserWasmUrl ? { wasmURL: browserWasmUrl } : {});
+        dbg("initialized ✓");
       } catch (err) {
         // initialize() is once-per-agent; tolerate "called more than once"
         // (HMR / repeated test imports) — that's idempotency, not a fallback.

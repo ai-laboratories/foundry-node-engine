@@ -167,7 +167,11 @@ export class ScriptEngine {
         } catch {
           return null;
         }
-      }),
+      },
+      // An in-flight esbuild op refs the process (it's real async work running in
+      // esbuild's own worker) so a spawned process boot (Vite) doesn't read
+      // activeHandles===0 and exit mid-build. See engine-worker's idle watcher.
+      { ref: () => this.process._ref(), unref: () => this.process._unref() }),
     );
     // worker_threads (P14): a real `Worker` runs a VFS module over this volume —
     // the primitive napi-rs v3 addons need. The worker side (parentPort/
@@ -180,7 +184,9 @@ export class ScriptEngine {
     // worker factory was provided); shell commands go through a runner the
     // shell phase installs. Spawning `node` without a factory throws (loud).
     if (opts.engineWorkerFactory) {
-      this.processManager = new ProcessManager(vol, opts.engineWorkerFactory);
+      // Pass THIS engine's registry so a server a spawned worker hosts is mirrored
+      // here (P14d cross-thread server bridge) → onServerReady → SW preview.
+      this.processManager = new ProcessManager(vol, opts.engineWorkerFactory, { serverRegistry: this.serverRegistry });
     }
     const childProcess: FoundryChildProcess = createChildProcess({
       spawnNode: (args, runOpts) => {

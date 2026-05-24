@@ -16,6 +16,7 @@
  */
 
 import type { SyncChannelHandle } from "./sync-channel";
+import type { VirtualRequest } from "../polyfills/net/server-registry";
 
 /** The init payload posted to a fresh engine worker (first `__fpInit` message):
  *  the VFS sync-channel it reads files over, and — when the host wires tier-2
@@ -37,7 +38,13 @@ export interface SpawnConfig {
 export type MainToWorker =
   | { type: "start"; config: SpawnConfig }
   | { type: "stdin"; data: string }
-  | { type: "signal"; signal: string };
+  | { type: "signal"; signal: string }
+  // CROSS-THREAD SERVER (P14d): a preview request the main thread routes INTO a
+  // server the worker is hosting (its `listen(port)` registered in the worker's
+  // own ServerRegistry). The worker dispatches it locally and streams the reply
+  // back via http-head/http-chunk/http-end (same head→chunk→end protocol the SW
+  // bridge uses, one thread-boundary deeper).
+  | { type: "http-request"; reqId: number; port: number; req: VirtualRequest };
 
 /** Sent from worker → main. */
 export type WorkerToMain =
@@ -45,7 +52,17 @@ export type WorkerToMain =
   | { type: "stdout"; data: string }
   | { type: "stderr"; data: string }
   | { type: "exit"; code: number }
-  | { type: "error"; message: string; stack?: string };
+  | { type: "error"; message: string; stack?: string }
+  // CROSS-THREAD SERVER (P14d): the worker announces a server it started so the
+  // main thread can register a remote proxy in ITS registry (→ onServerReady →
+  // the SW preview reaches it). `server-closed` tears that proxy down.
+  | { type: "server-listening"; port: number }
+  | { type: "server-closed"; port: number }
+  // The streamed reply to an `http-request`, keyed by `reqId`.
+  | { type: "http-head"; reqId: number; res: { statusCode: number; statusMessage: string; headers: Record<string, string> } }
+  | { type: "http-chunk"; reqId: number; chunk: Uint8Array }
+  | { type: "http-end"; reqId: number }
+  | { type: "http-error"; reqId: number; message: string };
 
 /** VFS operations the worker proxies to the main thread over the sync-channel.
  *  Each is `{ op, args }` JSON; the response is the op's return value (or an

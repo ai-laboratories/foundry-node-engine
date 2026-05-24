@@ -226,6 +226,8 @@ self.addEventListener('fetch', (event) => {
   if (target === null) return; // pass through to the network
 
   event.respondWith((async () => {
+   const COEP = { 'content-type': 'text/plain', 'cross-origin-embedder-policy': 'require-corp', 'cross-origin-resource-policy': 'cross-origin' };
+   try {
     const buf = ['GET', 'HEAD'].includes(event.request.method) ? new Uint8Array(0) : new Uint8Array(await event.request.arrayBuffer());
     const headers = {};
     event.request.headers.forEach((v, k) => { headers[k] = v; });
@@ -235,18 +237,26 @@ self.addEventListener('fetch', (event) => {
     // (even an error page). The happy path already has it (set by the proxy); the
     // fallback declares it too so a not-yet-connected runtime shows a readable
     // message instead of a COEP-blocked blank frame.
-    if (!out) {
-      return new Response('FoundryNodeEngine runtime not connected', {
-        status: 503,
-        headers: { 'content-type': 'text/plain', 'cross-origin-embedder-policy': 'require-corp', 'cross-origin-resource-policy': 'cross-origin' },
-      });
-    }
+    if (!out) return new Response('FoundryNodeEngine runtime not connected', { status: 503, headers: COEP });
     // Null-body statuses (101/204/205/304) MUST NOT carry a body — the Response
     // constructor throws otherwise, rejecting respondWith (Firefox surfaces it as
     // NS_ERROR_CORRUPTED_CONTENT). Vite serves its immutable .vite/deps/*.js with
     // strong caching, so a revalidating reload gets a 304 here — pass null body.
     var nullBody = out.res.statusCode === 101 || out.res.statusCode === 204 || out.res.statusCode === 205 || out.res.statusCode === 304;
-    return new Response(nullBody ? null : out.stream, { status: out.res.statusCode, statusText: out.res.statusMessage, headers: out.res.headers });
+    // Sanitize headers: drop any whose name/value the Headers/Response constructor
+    // would reject (a single bad header otherwise throws synchronously and rejects
+    // respondWith → opaque "ServiceWorker unexpected error" / NS_ERROR_CORRUPTED).
+    const safe = {};
+    for (const k in out.res.headers) {
+      try { new Headers({ [k]: String(out.res.headers[k]) }); safe[k] = out.res.headers[k]; }
+      catch (he) { /* skip the offending header but keep serving */ }
+    }
+    return new Response(nullBody ? null : out.stream, { status: out.res.statusCode, statusText: out.res.statusMessage, headers: safe });
+   } catch (e) {
+    // Never let respondWith reject — surface the real reason as a readable,
+    // COEP-carrying 500 instead of an opaque browser error in the iframe.
+    return new Response('FoundryNodeEngine preview SW error: ' + ((e && (e.stack || e.message)) || e), { status: 500, headers: COEP });
+   }
   })());
 });
 `;

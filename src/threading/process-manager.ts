@@ -20,7 +20,8 @@ import { startExecHost, type AsyncExecShell } from "./exec-host";
 import { ProcessHandle } from "./process-handle";
 import { WorkerPool } from "./worker-pool";
 import type { InlineWorkerHandle } from "./inline-worker";
-import type { SpawnConfig } from "./worker-protocol";
+import type { SpawnConfig, WorkerToMain } from "./worker-protocol";
+import type { ServerRegistry, VirtualRequest, VirtualResponse } from "../polyfills/net/server-registry";
 
 /** Creates a fresh (uninitialised) engine worker. ProcessManager posts the
  *  VFS-init + start messages itself. */
@@ -44,15 +45,23 @@ export class ProcessManager {
   // ergonomics WebContainer doesn't expose (await all spawned work draining).
   private exitListeners = new Set<(pid: number, code: number) => void>();
   private idleWaiters: Array<() => void> = [];
+  // CROSS-THREAD SERVER (P14d): the MAIN engine's registry, so a server a worker
+  // hosts can be registered here (→ onServerReady → reachable by the SW preview).
+  private serverRegistry: ServerRegistry | null = null;
+  // In-flight cross-thread dispatches, keyed by reqId, reassembled from the
+  // worker's http-head/http-chunk/http-end stream messages.
+  private httpPending = new Map<number, { onHead: (res: Omit<VirtualResponse, "body">) => void; onChunk: (c: Uint8Array) => void; onEnd: () => void; onError: (m: string) => void }>();
+  private nextReqId = 1;
 
   constructor(
     private vol: MemoryVolume,
     createEngineWorker: EngineWorkerFactory,
-    opts: { maxConcurrent?: number; prewarm?: number } = {},
+    opts: { maxConcurrent?: number; prewarm?: number; serverRegistry?: ServerRegistry } = {},
   ) {
     // The pool reuses booted worker realms (warm spawn skips the ~30 ms realm
     // boot) and caps concurrency at `maxConcurrent`.
     this.pool = new WorkerPool(createEngineWorker, opts.maxConcurrent ?? 8);
+    this.serverRegistry = opts.serverRegistry ?? null;
     if (opts.prewarm) this.pool.prewarm(opts.prewarm);
   }
 
@@ -140,15 +149,33 @@ export class ProcessManager {
 
     // A worker that errors is in an unknown state → discard it (don't reuse).
     let broken = false;
+    // Ports this worker registered in the MAIN registry (P14d) — torn down on exit.
+    const registeredPorts = new Set<number>();
     // onMessage/onError REPLACE the previous task's handlers (single-handler
     // inline worker), so reusing a pooled realm never stacks listeners.
     worker.onMessage((raw) => {
-      const msg = raw as { type: string };
-      if (msg.type === "ready") {
-        worker.postMessage({ type: "start", config });
-        return;
+      const msg = raw as WorkerToMain;
+      switch (msg.type) {
+        case "ready":
+          worker.postMessage({ type: "start", config });
+          return;
+        // CROSS-THREAD SERVER (P14d): mirror the worker's server into the main
+        // registry / tear it down; stream replies back into pending dispatches.
+        case "server-listening":
+          this.registerRemoteServer(worker, msg.port, registeredPorts);
+          return;
+        case "server-closed":
+          this.unregisterRemoteServer(msg.port, registeredPorts);
+          return;
+        case "http-head":
+        case "http-chunk":
+        case "http-end":
+        case "http-error":
+          this.handleHttpReply(msg);
+          return;
+        default:
+          handle.handleMessage(msg as Parameters<ProcessHandle["handleMessage"]>[0]);
       }
-      handle.handleMessage(msg as Parameters<ProcessHandle["handleMessage"]>[0]);
     });
     worker.onError((err) => {
       broken = true;
@@ -160,6 +187,10 @@ export class ProcessManager {
     // On exit, return the realm to the pool for reuse — unless it was killed or
     // errored (then discard + terminate, since its state is unknown).
     handle.once("exit", () => {
+      // Tear down any servers this worker exposed (the worker may exit without a
+      // clean close), so the main registry doesn't keep dead remote proxies.
+      for (const p of registeredPorts) this.serverRegistry?.close(p);
+      registeredPorts.clear();
       if (broken || handle.killed) this.pool.discard(worker);
       else this.pool.release(worker);
       this.finishProcess(handle.pid, handle.exitCode ?? 0);
@@ -167,6 +198,67 @@ export class ProcessManager {
 
     // Hand the worker its channels; it replies "ready", then we send "start".
     worker.postMessage({ __fpInit: { vfsChannel, execChannel } });
+  }
+
+  // --- cross-thread server bridge (P14d) ---------------------------------
+
+  // A worker announced a listening HTTP server: register a proxy in the MAIN
+  // registry whose dispatch forwards across the worker boundary. Registering
+  // fires the main registry's onListen hook → onServerReady → the SW preview can
+  // reach it, identically to an in-process server.
+  private registerRemoteServer(worker: InlineWorkerHandle, port: number, registeredPorts: Set<number>): void {
+    if (!this.serverRegistry) return; // no main registry wired → nothing to expose into
+    try {
+      this.serverRegistry.listenHttp(port, { dispatch: (req) => this.dispatchToWorker(worker, port, req) });
+      registeredPorts.add(port);
+    } catch {
+      // EADDRINUSE on the main registry (port already taken) — leave the existing
+      // owner in place; this worker's server just isn't previewable on that port.
+    }
+  }
+
+  private unregisterRemoteServer(port: number, registeredPorts: Set<number>): void {
+    if (registeredPorts.delete(port)) this.serverRegistry?.close(port);
+  }
+
+  // Forward one request into the worker's server and rebuild its streamed reply
+  // (head → chunk* → end) as a VirtualResponse whose body streams as chunks land.
+  private dispatchToWorker(worker: InlineWorkerHandle, port: number, req: VirtualRequest): Promise<VirtualResponse> {
+    return new Promise<VirtualResponse>((resolve, reject) => {
+      const reqId = this.nextReqId++;
+      let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let headed = false;
+      const stream = new ReadableStream<Uint8Array>({ start: (c) => (controller = c) });
+      this.httpPending.set(reqId, {
+        onHead: (res) => {
+          headed = true;
+          resolve({ ...res, body: stream });
+        },
+        onChunk: (chunk) => controller?.enqueue(chunk),
+        onEnd: () => controller?.close(),
+        onError: (message) => {
+          // Before head → reject the dispatch (ECONNREFUSED-style); after head →
+          // error the in-flight body stream.
+          if (headed) controller?.error(new Error(message));
+          else reject(new Error(message));
+        },
+      });
+      worker.postMessage({ type: "http-request", reqId, port, req });
+    });
+  }
+
+  private handleHttpReply(msg: Extract<WorkerToMain, { type: "http-head" | "http-chunk" | "http-end" | "http-error" }>): void {
+    const entry = this.httpPending.get(msg.reqId);
+    if (!entry) return;
+    if (msg.type === "http-head") entry.onHead(msg.res);
+    else if (msg.type === "http-chunk") entry.onChunk(msg.chunk);
+    else if (msg.type === "http-end") {
+      this.httpPending.delete(msg.reqId);
+      entry.onEnd();
+    } else {
+      this.httpPending.delete(msg.reqId);
+      entry.onError(msg.message);
+    }
   }
 
   // Remove from the table + fire lifecycle once (idempotent per pid).

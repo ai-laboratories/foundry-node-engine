@@ -18,7 +18,7 @@
  * plain `default` export keeps the VFS-less `build` for non-engine callers.
  */
 
-import { getEsbuild, transformSync as workerTransformSync, loaderForFile, type Loader } from "../transformer";
+import { getEsbuild, transformSync as workerTransformSync, loaderForFile, dbgEsbuild, type Loader } from "../transformer";
 import type { MemoryVolume } from "../memory-volume";
 import * as posixPath from "./path";
 
@@ -63,6 +63,7 @@ function vfsPlugin(vol: MemoryVolume, getCwd: () => string, resolveModule: VfsRe
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     setup(build: any) {
       build.onResolve({ filter: /.*/ }, (args: { path: string; importer?: string; resolveDir?: string; namespace?: string }) => {
+        dbgEsbuild("onResolve " + args.path);
         if (args.namespace && args.namespace !== "file" && args.namespace !== NS) return undefined; // virtual — not ours
         if (/^(data:|https?:|node:)/.test(args.path)) return undefined;
         const fromDir = args.resolveDir || (args.importer ? posixPath.dirname(args.importer) : getCwd());
@@ -76,10 +77,12 @@ function vfsPlugin(vol: MemoryVolume, getCwd: () => string, resolveModule: VfsRe
         if (resolved.startsWith("core:")) return { path: args.path, external: true }; // Node builtin
         return { path: resolved, namespace: NS };
       });
-      const load = (args: { path: string }) =>
-        vol.existsSync(args.path)
+      const load = (args: { path: string }) => {
+        dbgEsbuild("onLoad " + args.path);
+        return vol.existsSync(args.path)
           ? { contents: readVfs(vol, args.path), loader: loaderForExt(args.path), resolveDir: posixPath.dirname(args.path) }
           : undefined;
+      };
       build.onLoad({ filter: /.*/, namespace: NS }, load);
       // Fallback: a path another plugin (e.g. Vite's optimizer) resolved into the
       // default `file` namespace is still read from the VFS.
@@ -106,26 +109,86 @@ async function formatMessages(messages: unknown[], options: Record<string, unkno
 /** Per-engine esbuild bound to a VFS — `build()`/`context()` resolve + read
  *  files from `vol` via the engine's resolver, so esbuild bundles entirely from
  *  the volume (it has no host fs in the browser). */
-export function createEsbuild(vol: MemoryVolume, getCwd: () => string, resolveModule: VfsResolve) {
+export function createEsbuild(vol: MemoryVolume, getCwd: () => string, resolveModule: VfsResolve, keepAlive?: KeepAlive) {
+  // An esbuild operation is real async work (esbuild runs in its own worker) — ref
+  // the process for its duration so a spawned process doesn't see `activeHandles===0`
+  // and exit mid-build. Mirrors Node, where esbuild's worker is an active handle.
+  const ref = keepAlive?.ref ?? (() => {});
+  const unref = keepAlive?.unref ?? (() => {});
+  const keptAlive = async <T>(fn: () => Promise<T>): Promise<T> => {
+    ref();
+    try {
+      return await fn();
+    } finally {
+      unref();
+    }
+  };
+  // esbuild-wasm has NO filesystem, so `write: true` (esbuild's default) writes
+  // nothing — Vite's dep-optimizer then can't find the `.vite/deps/*.js` it asked
+  // esbuild to emit (→ ENOENT → a blank app). So we ALWAYS run `write: false` to get
+  // the outputs in memory, then persist them to the VFS ourselves when the caller
+  // wanted them on disk. This is the standard esbuild-in-browser pattern.
+  const persistOutputs = (result: { outputFiles?: Array<{ path: string; contents: Uint8Array }> }): void => {
+    for (const f of result.outputFiles ?? []) {
+      const dir = posixPath.dirname(f.path);
+      try {
+        vol.mkdirSync(dir, { recursive: true });
+      } catch {
+        /* dir exists */
+      }
+      vol.writeFileSync(f.path, f.contents);
+    }
+  };
   return {
     initialize: async (): Promise<void> => void (await getEsbuild()),
-    transform,
+    transform: keepAlive ? (input: string, opts?: EsbuildTransformOptions) => keptAlive(() => transform(input, opts)) : transform,
     transformSync,
     formatMessages,
     version: "0.28.0",
     async build(options: Record<string, unknown> = {}): Promise<unknown> {
       const esbuild = await getEsbuild();
+      const wantWrite = options.write !== false; // esbuild defaults to write:true
+      dbgEsbuild("build() start: " + JSON.stringify(options.entryPoints ?? options.stdin ?? "?"));
       const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
-      return esbuild.build({ ...options, plugins });
+      const r = (await keptAlive(() => esbuild.build({ ...options, write: false, plugins }))) as { outputFiles?: Array<{ path: string; contents: Uint8Array }> };
+      if (wantWrite) persistOutputs(r);
+      dbgEsbuild("build() done" + (wantWrite ? ` (persisted ${r.outputFiles?.length ?? 0} files to VFS)` : ""));
+      return r;
     },
     // Incremental build context (Vite's dep-optimizer + scanner use
-    // `esbuild.context(...).rebuild()`). Same VFS plugin so it reads the volume.
+    // `esbuild.context(...).rebuild()`). Same VFS plugin so it reads the volume,
+    // and rebuild() persists its outputs to the VFS (the optimizer's deps).
     async context(options: Record<string, unknown> = {}): Promise<unknown> {
       const esbuild = await getEsbuild();
+      const wantWrite = options.write !== false;
+      dbgEsbuild("context() start");
       const plugins = [...((options.plugins as unknown[]) ?? []), vfsPlugin(vol, getCwd, resolveModule)];
-      return esbuild.context({ ...options, plugins });
+      const ctx = (await esbuild.context({ ...options, write: false, plugins })) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+      dbgEsbuild("context() done");
+      // Wrap rebuild() to keep the process alive across it AND persist the bundled
+      // deps to the VFS (esbuild-wasm wrote nothing — see persistOutputs above).
+      if (ctx && typeof ctx.rebuild === "function") {
+        const origRebuild = ctx.rebuild.bind(ctx);
+        ctx.rebuild = (...a: unknown[]) =>
+          keptAlive(async () => {
+            const res = (await origRebuild(...a)) as { outputFiles?: Array<{ path: string; contents: Uint8Array }> };
+            if (wantWrite) {
+              persistOutputs(res);
+              dbgEsbuild(`rebuild() persisted ${res.outputFiles?.length ?? 0} files to VFS`);
+            }
+            return res;
+          });
+      }
+      return ctx;
     },
   };
+}
+
+/** Process keep-alive hooks: ref while an async esbuild op is in flight, unref when
+ *  it settles — so a spawned process stays alive across a multi-step server boot. */
+export interface KeepAlive {
+  ref(): void;
+  unref(): void;
 }
 
 // VFS-less default (the transformer path + direct importers/tests). `build`

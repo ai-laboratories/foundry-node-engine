@@ -1,14 +1,17 @@
 // framework-harness — shared driver for the framework dev-server examples.
 // ========================================================================
-// react / vue / next / nuxt all follow the same flow: boot FNE, npm-install the
-// framework into the in-tab VFS, write a minimal app, run the dev server via
-// `fp.run` (main engine — visible to the preview proxy + the HMR WS bridge), and
-// preview it. This helper centralises that flow and — crucially — SURFACES THE
-// CURRENT STATUS at every step (install progress, boot output, the exact error),
-// so each page shows honestly what works today and what doesn't.
+// react / vue / svelte / solid / next / nuxt all follow the same flow: boot FNE,
+// npm-install the framework into the in-tab VFS, then SPAWN the dev server in a
+// worker (`fp.spawn('node', [entry])`) so it runs on its own thread — never
+// blocking the page — exactly like NodePod's `pod.spawn('npm',['run','dev'])`.
+// The worker announces its `listen(port)` across the thread boundary (P14d
+// cross-thread server bridge); FNE mirrors it into the main registry, fires
+// `server-ready`, and the SW proxy previews it. This helper centralises that flow
+// and SURFACES THE STATUS at every step (install, boot output, the exact error).
 //
-// These are real-browser harnesses: the dev-server boot + transforms are reached
-// here, but the final preview serving rides the service worker (browser-only).
+// (The in-process `fp.run` path was the wrong topology for a live dev server: the
+// optimizer + server contended with the page's single thread, causing the 504
+// "Outdated Optimize Dep" churn. Spawning gives the dev server its own event loop.)
 import {
   FoundryNodeEngine,
   proxyForRegistry,
@@ -16,6 +19,7 @@ import {
   createWsBridge,
   previewUrl,
   configureBrowserTransform,
+  createInlineWorker,
 } from "/dist/browser.js";
 
 // esbuild-wasm is external to the bundle, so tell the transformer where its wasm
@@ -67,7 +71,7 @@ function makeLog(el) {
  * @param {object} cfg
  * @param {string[]} cfg.install   npm packages to install (real install in-tab)
  * @param {Record<string,string>} cfg.files  initial VFS files ({ "/app/..": text })
- * @param {string} cfg.entry       VFS path of the dev-server boot script to run
+ * @param {string} cfg.entry       VFS path of the dev-server boot script to spawn
  * @param {number} cfg.port        port the dev server is expected to listen on
  */
 export async function runFramework(cfg) {
@@ -80,19 +84,22 @@ export async function runFramework(cfg) {
     if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
 
     setStatus("booting FoundryNodeEngine…");
-    const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files: cfg.files });
+    // The dev server runs in a spawned worker; the factory builds that worker from
+    // the self-contained engine-worker bundle (served same-origin by serve.js).
+    const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+    const fp = await FoundryNodeEngine.boot({
+      swUrl: "/__sw__.js",
+      files: cfg.files,
+      engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+    });
 
-    // Surface the dev server's stdout/stderr live. (The SDK maps stderr to the
-    // 'error' event, which throws if unhandled — so we MUST attach a listener;
-    // a framework's warnings/errors then show in the log instead of crashing.)
+    // Main-engine stdout/stderr (npm install etc.). MUST attach an 'error'
+    // listener — the SDK maps stderr to 'error', which throws if unhandled.
     fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
     fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
-    // Install FIRST (a real npm install — can take a while), THEN bind the
-    // service worker right before previewing. Binding the MessagePort is done
-    // late, like the express example: a long install between bind and use can
-    // outlive the bound port if the SW re-activates meanwhile, leaving the SW
-    // with no runtime → the iframe gets a non-happy-path (non-COEP) response.
+    // Install on the main engine (writes node_modules into the shared VFS the
+    // spawned worker reads over the SAB bridge).
     setStatus(`npm install ${cfg.install.join(" ")} … (real install — can take a while)`);
     log(`$ npm install ${cfg.install.join(" ")}`, "info");
     const inst = await fp.install(cfg.install);
@@ -104,10 +111,10 @@ export async function runFramework(cfg) {
     }
     log("✓ install complete", "stdout");
 
-    // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge) and
-    // bind it to the CONTROLLING service worker — rebinding a fresh port if the
-    // controller ever changes. `wire(port)` returns the onmessage handler that
-    // demuxes ws:* frames to the WS bridge and everything else to the HTTP proxy.
+    // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge), bound
+    // to the CONTROLLING service worker (rebinding a fresh port if it changes).
+    // The proxy reads the MAIN registry — which is where P14d mirrors the
+    // worker-hosted dev server, so previews resolve across the thread boundary.
     const proxyBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
     const wsBridge = createWsBridge(fp.getEngine().getWsModule());
     const wire = (port) => {
@@ -120,31 +127,37 @@ export async function runFramework(cfg) {
     };
     await bindRuntimeToServiceWorker(wire);
 
-    setStatus("booting the dev server…");
-    log(`$ node ${cfg.entry}`, "info");
-    fp.run(cfg.entry);
+    // server-ready fires when the worker's `listen(port)` is mirrored into the
+    // main registry (P14d). Resolve the preview port from it.
+    const serverReady = new Promise((resolve) => fp.on("server-ready", (port) => resolve(port)));
 
-    // Poll the expected port: if the dev server starts listening, preview it.
-    let listening = false;
-    for (let i = 0; i < 300; i++) {
-      try {
-        const res = await fp.request(cfg.port, { path: "/" });
-        if (res && res.statusCode) {
-          listening = true;
-          break;
-        }
-      } catch {
-        /* not up yet */
-      }
-      await new Promise((r) => setTimeout(r, 200));
-    }
+    // The spawned worker needs its own esbuild-wasm — a worker realm has no import
+    // map, so pass ABSOLUTE asset URLs in the env; engine-worker points the
+    // transformer at them (Vite's config bundle / dep optimize / JSX transform).
+    const origin = location.origin;
+    const env = {
+      FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
+      FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
+      FP_WORKER_TRACE: "1", // full visibility: narrate lifecycle + every VFS op
+    };
 
-    if (listening) {
-      log(`✓ dev server LISTENING on :${cfg.port} — previewing`, "stdout");
-      setStatus(`✅ WORKING — dev server on :${cfg.port}`);
-      document.getElementById("preview").src = previewUrl(cfg.port, "/");
+    setStatus("spawning the dev server (own worker thread)…");
+    log(`$ node ${cfg.entry}   (spawned in a worker — off the main thread)`, "info");
+    const proc = fp.spawn("node", [cfg.entry], { env });
+    proc.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+    proc.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+    // Preview once the server is announced; otherwise surface the boot failure.
+    let timedOut = false;
+    const timeout = new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(undefined); }, 120000));
+    const port = await Promise.race([serverReady, timeout]);
+
+    if (!timedOut && port) {
+      log(`✓ dev server LISTENING on :${port} — previewing`, "stdout");
+      setStatus(`✅ WORKING — dev server on :${port} (in a worker thread)`);
+      document.getElementById("preview").src = previewUrl(port, "/");
     } else {
-      log(`✗ dev server did not reach LISTENING on :${cfg.port} within ~60s — see the boot errors above`, "stderr");
+      log(`✗ dev server did not reach server-ready within ~120s — see the boot output above`, "stderr");
       setStatus("STATUS: installed, but the dev server didn't boot (see log) — current known edge");
     }
   } catch (e) {
