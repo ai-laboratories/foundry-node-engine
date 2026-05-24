@@ -13,6 +13,7 @@
 
 import { EventEmitter } from "./events";
 import type { ServerRegistry } from "./net/server-registry";
+import { WsUpgradeSocket, randomWebSocketKey } from "./ws-upgrade-socket";
 
 const CONNECTING = 0;
 const OPEN = 1;
@@ -30,6 +31,9 @@ export function createWs(registry: ServerRegistry) {
     peer: WebSocket | null = null;
     protocol = ""; // negotiated subprotocol (e.g. Vite's 'vite-hmr')
     reqUrl = ""; // the full connect URL (path+query, e.g. Vite's `?token=…`) — carried so a cross-thread bridge can replay it into the worker's upgrade handshake
+    // When this client reached its server via an http `upgrade` (a real bundled `ws`
+    // server, e.g. Vite HMR), frames route through this framing socket, not `peer`.
+    _sink: WsUpgradeSocket | null = null;
 
     // `new WebSocket(url, protocols)` (client). Server-side instances are created
     // without a url by the server when accepting a connection.
@@ -64,11 +68,27 @@ export function createWs(registry: ServerRegistry) {
       // to WebSocketServer.handleUpgrade (below), which links us to a server socket.
       const httpServer = registry.getHttpServer(port) as unknown as { listenerCount?(e: string): number; emit?(e: string, ...a: unknown[]): boolean } | undefined;
       if (httpServer && typeof httpServer.listenerCount === "function" && httpServer.listenerCount("upgrade") > 0) {
-        const req = { url: u.pathname + u.search, headers: { upgrade: "websocket", connection: "Upgrade", host: `localhost:${port}`, "sec-websocket-protocol": this.protocol } };
-        httpServer.emit!("upgrade", req, { __fpClient: this }, new Uint8Array(0));
-        // If no handler accepted (e.g. subprotocol mismatch) `peer` stays null → refuse.
+        // Hand the http server's `upgrade` handler a real framing socket so a bundled
+        // `ws` server (Vite HMR) completes the RFC-6455 handshake against it; frames
+        // route through `_sink` (see send/close). Include the headers `ws` validates.
+        const sink = new WsUpgradeSocket(this);
+        this._sink = sink;
+        const headers: Record<string, string> = {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          host: `localhost:${port}`,
+          "sec-websocket-version": "13",
+          "sec-websocket-key": randomWebSocketKey(),
+        };
+        if (this.protocol) headers["sec-websocket-protocol"] = this.protocol;
+        httpServer.emit!("upgrade", { method: "GET", url: u.pathname + u.search, headers }, sink, new Uint8Array(0));
+        // If no handler accepted (e.g. subprotocol mismatch) the socket got no
+        // handshake write → still CONNECTING → refuse.
         queueMicrotask(() => {
-          if (!this.peer && this.readyState === CONNECTING) this.emit("error", Object.assign(new Error(`ws upgrade refused ${url}`), { code: "ECONNREFUSED" }));
+          if (this.readyState === CONNECTING) {
+            this._sink = null;
+            this.emit("error", Object.assign(new Error(`ws upgrade refused ${url}`), { code: "ECONNREFUSED" }));
+          }
         });
         return;
       }
@@ -76,12 +96,22 @@ export function createWs(registry: ServerRegistry) {
     }
 
     send(data: string | Uint8Array): void {
-      if (this.readyState !== OPEN || !this.peer) return;
+      if (this.readyState !== OPEN) return;
+      if (this._sink) {
+        this._sink.sendFromClient(data); // framed → the real `ws` server (upgrade path)
+        return;
+      }
+      if (!this.peer) return;
       queueMicrotask(() => this.peer?.emit("message", data));
     }
     close(code = 1000, reason = ""): void {
       if (this.readyState === CLOSED) return;
       this.readyState = CLOSED;
+      if (this._sink) {
+        this._sink.closeFromClient(code, reason); // send a close frame to the `ws` server
+        queueMicrotask(() => this.emit("close", code, reason));
+        return;
+      }
       queueMicrotask(() => {
         this.peer && (this.peer.readyState = CLOSED);
         this.peer?.emit("close", code, reason);
@@ -144,6 +174,9 @@ export function createWs(registry: ServerRegistry) {
       const serverSide = new WebSocket();
       serverSide.protocol = req?.headers?.["sec-websocket-protocol"] ?? "";
       if (client) {
+        // In-engine peer → link the loopback directly (no framing). Clear the
+        // client's framing sink so its send()/close() use the loopback `peer`.
+        client._sink = null;
         client.peer = serverSide;
         serverSide.peer = client;
       }

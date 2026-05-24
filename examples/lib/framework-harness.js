@@ -73,6 +73,9 @@ function makeLog(el) {
  * @param {Record<string,string>} cfg.files  initial VFS files ({ "/app/..": text })
  * @param {string} cfg.entry       VFS path of the dev-server boot script to spawn
  * @param {number} cfg.port        port the dev server is expected to listen on
+ * @param {{ file: string, content: (rev: number) => string }} [cfg.hmr]
+ *        optional: adds an "Edit source live" button that rewrites `file` in the
+ *        VFS (host-side) to test HMR — the change should hot-swap into the iframe.
  */
 export async function runFramework(cfg) {
   const logEl = document.getElementById("log");
@@ -158,6 +161,24 @@ export async function runFramework(cfg) {
       log(`✓ dev server LISTENING on :${port} — previewing`, "stdout");
       setStatus(`✅ WORKING — dev server on :${port} (in a worker thread)`);
       document.getElementById("preview").src = previewUrl(port, "/");
+
+      // HMR proof: a button that rewrites a source file IN THE VFS from the host.
+      // The main-thread volume's change feed is forwarded to the worker (P14e), so
+      // the dev server's watcher fires → HMR pushes the update over the bridged ws.
+      // If the iframe hot-swaps WITHOUT a reload (and component state survives), it's
+      // genuine HMR. `cfg.hmr.content(rev)` returns the new file text per click.
+      if (cfg.hmr) {
+        let rev = 0;
+        const btn = document.createElement("button");
+        btn.textContent = "✎ Edit source live (HMR)";
+        btn.style.cssText = "margin:10px 0;padding:8px 14px;background:#2a2a4a;color:#dfe;border:1px solid #5a3;border-radius:6px;cursor:pointer;font-family:inherit;font-size:12.5px";
+        btn.onclick = () => {
+          rev++;
+          fp.fs.writeFileSync(cfg.hmr.file, cfg.hmr.content(rev));
+          log(`✎ host wrote ${cfg.hmr.file} (edit #${rev}) — watch the iframe hot-swap (no reload; any counter survives = HMR)`, "info");
+        };
+        document.getElementById("status").after(btn);
+      }
     } else {
       log(`✗ dev server did not reach server-ready within ~120s — see the boot output above`, "stderr");
       setStatus("STATUS: installed, but the dev server didn't boot (see log) — current known edge");

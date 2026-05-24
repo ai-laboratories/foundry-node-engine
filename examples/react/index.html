@@ -38,7 +38,27 @@
         "/app/src/App.jsx": "src/App.jsx",
         "/app/dev.js": "dev.js",
       });
-      runFramework({ install: ["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19"], files, entry: "/app/dev.js", port: 5173 });
+      // HMR test: each click rewrites /app/src/App.jsx (host-side) — the heading
+      // changes live and the counter state survives (proof it's HMR, not a reload).
+      const appSource = (rev) =>
+        'import { useState } from "react";\n' +
+        "export default function App() {\n" +
+        "  const [n, setN] = useState(0);\n" +
+        "  return (\n" +
+        '    <div style={{ fontFamily: "ui-monospace, monospace", padding: 24 }}>\n' +
+        "      <h2>HMR edit #" + rev + " 🔥 live from the host</h2>\n" +
+        "      <button onClick={() => setN(n + 1)}>count is {n}</button>\n" +
+        "      <p>Heading changed with no reload. If the count above survived, that's HMR (react-refresh).</p>\n" +
+        "    </div>\n" +
+        "  );\n" +
+        "}\n";
+      runFramework({
+        install: ["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19"],
+        files,
+        entry: "/app/dev.js",
+        port: 5173,
+        hmr: { file: "/app/src/App.jsx", content: appSource },
+      });
     </script>
   </body>
 </html>

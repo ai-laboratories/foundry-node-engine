@@ -56,13 +56,15 @@
     "@node-rs/argon2-wasm32-wasi": "^2.0.2",
     "@tybys/wasm-util": "^0.10.2",
     "@types/node": "^25.0.0",
+    "@types/ws": "^8.18.1",
     "esbuild": "^0.28.0",
     "esbuild-plugin-polyfill-node": "^0.3.0",
     "fake-indexeddb": "^6.2.5",
     "sass": "^1.100.0",
     "tsup": "^8.3.0",
     "typescript": "^6",
-    "vitest": "^4.1.4"
+    "vitest": "^4.1.4",
+    "ws": "^8.18.0"
   },
   "engines": {
     "node": ">=20"
