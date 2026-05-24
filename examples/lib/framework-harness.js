@@ -1,6 +1,6 @@
 // framework-harness — shared driver for the framework dev-server examples.
 // ========================================================================
-// react / vue / svelte / solid / next / nuxt all follow the same flow: boot FNE,
+// react / vue / shadcn (+ nuxt long-pole) all follow the same flow: boot FNE,
 // npm-install the framework into the in-tab VFS, then SPAWN the dev server in a
 // worker (`fp.spawn('node', [entry])`) so it runs on its own thread — never
 // blocking the page — exactly like NodePod's `pod.spawn('npm',['run','dev'])`.
@@ -100,6 +100,14 @@ export async function runFramework(cfg) {
     // listener — the SDK maps stderr to 'error', which throws if unhandled.
     fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
     fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+    // P14d WebContainer-parity events, surfaced live so the examples actually
+    // exercise the API: `port` (server open/close) + `preview-message` (the
+    // previewed iframe's console/errors, posted by the injected preview client).
+    fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "info"));
+    fp.on("preview-message", (d) => {
+      const m = d && d.type === "console" ? `[preview console.${d.level}] ${(d.args || []).join(" ")}` : `[preview ${d && d.type}] ${(d && (d.message || d.url)) || ""}`;
+      log(m.slice(0, 300), d && d.type === "error" ? "stderr" : "stdout");
+    });
 
     // Install on the main engine (writes node_modules into the shared VFS the
     // spawned worker reads over the SAB bridge).
@@ -167,18 +175,45 @@ export async function runFramework(cfg) {
       // the dev server's watcher fires → HMR pushes the update over the bridged ws.
       // If the iframe hot-swaps WITHOUT a reload (and component state survives), it's
       // genuine HMR. `cfg.hmr.content(rev)` returns the new file text per click.
+      // A small toolbar that EXERCISES the P14d WebContainer-parity API in-browser.
+      const bar = document.createElement("div");
+      bar.style.cssText = "margin:10px 0;display:flex;gap:8px;flex-wrap:wrap";
+      const mkBtn = (label) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.style.cssText = "padding:8px 14px;background:#2a2a4a;color:#dfe;border:1px solid #5a3;border-radius:6px;cursor:pointer;font-family:inherit;font-size:12.5px";
+        bar.appendChild(b);
+        return b;
+      };
+
+      // HMR proof: rewrite a source file IN THE VFS from the host. The change feed
+      // is forwarded to the worker (P14e) → the dev server's watcher fires → HMR
+      // pushes the update over the bridged ws → the iframe hot-swaps (no reload).
       if (cfg.hmr) {
         let rev = 0;
-        const btn = document.createElement("button");
-        btn.textContent = "✎ Edit source live (HMR)";
-        btn.style.cssText = "margin:10px 0;padding:8px 14px;background:#2a2a4a;color:#dfe;border:1px solid #5a3;border-radius:6px;cursor:pointer;font-family:inherit;font-size:12.5px";
-        btn.onclick = () => {
+        mkBtn("✎ Edit source live (HMR)").onclick = () => {
           rev++;
           fp.fs.writeFileSync(cfg.hmr.file, cfg.hmr.content(rev));
           log(`✎ host wrote ${cfg.hmr.file} (edit #${rev}) — watch the iframe hot-swap (no reload; any counter survives = HMR)`, "info");
         };
-        document.getElementById("status").after(btn);
       }
+      // P14d `reloadPreview` — re-navigate the iframe through the engine.
+      mkBtn("⟳ Reload preview").onclick = () => {
+        fp.reloadPreview(document.getElementById("preview"));
+        log("↻ fp.reloadPreview(iframe)", "info");
+      };
+      // P14d `export({format:'zip'})` — download the workspace as a real .zip.
+      mkBtn("⬇ Export workspace .zip").onclick = () => {
+        const zip = fp.export({ format: "zip" });
+        const url = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "workspace.zip";
+        a.click();
+        URL.revokeObjectURL(url);
+        log(`⬇ fp.export({format:'zip'}) → ${zip.length} bytes downloaded`, "stdout");
+      };
+      document.getElementById("status").after(bar);
     } else {
       log(`✗ dev server did not reach server-ready within ~120s — see the boot output above`, "stderr");
       setStatus("STATUS: installed, but the dev server didn't boot (see log) — current known edge");

@@ -26,11 +26,14 @@
  * is no degraded no-SAB path (the one true path is SAB; see CLEAN-ROOM-LOG CR4).
  */
 
+import { deflate } from "pako";
 import { EventEmitter } from "../polyfills/events";
 import { MemoryVolume, type VolumeSnapshot } from "../memory-volume";
 import { ScriptEngine } from "../script-engine";
 import { createFs, type FoundryFs } from "../polyfills/fs";
-import { RequestProxy, proxyForRegistry, type ProxyResponse } from "../request-proxy";
+import { RequestProxy, proxyForRegistry, previewUrl, type ProxyResponse } from "../request-proxy";
+import { base64ToBytes } from "../helpers/byte-encoding";
+import { zipSync } from "./archive";
 import { Shell } from "../shell/shell";
 import { registerShellCommands } from "../shell/commands";
 import { canUseSyncChannel } from "../integrations/headers";
@@ -68,8 +71,17 @@ export interface FoundryNodeEngineBootOptions {
   snapshot?: VolumeSnapshot;
 }
 
-/** The events FoundryNodeEngine emits (the main engine's stdout/stderr + lifecycle). */
-export type FoundryNodeEngineEvent = "output" | "error" | "server-ready" | "exit";
+/** The events FoundryNodeEngine emits — the engine's stdout/stderr + lifecycle, plus
+ *  the WebContainer-parity surface (P14d):
+ *    - `output` / `error` — main-engine stdout / stderr (string)
+ *    - `server-ready` (port, url) — an HTTP server is listening + previewable
+ *    - `port` (port, 'open'|'close', url) — any server opened/closed (superset of server-ready)
+ *    - `preview-message` (data) — a `postMessage` from inside a previewed iframe
+ *    - `exit` (code) — the runtime was disposed */
+export type FoundryNodeEngineEvent = "output" | "error" | "server-ready" | "port" | "preview-message" | "exit";
+
+/** A workspace export encoding (P14d, WebContainer `export` parity). */
+export type ExportFormat = "json" | "binary" | "zip";
 
 export class FoundryNodeEngine extends EventEmitter {
   readonly vol: MemoryVolume;
@@ -103,8 +115,15 @@ export class FoundryNodeEngine extends EventEmitter {
       onStderr: (t) => this.emit("error", t),
       onServerReady: (port) => {
         this.lastPort = port;
-        this.emit("server-ready", port);
+        // server-ready carries (port, url) — the extra arg is backward-compatible
+        // with one-arg listeners. `port`(open) is the WebContainer-style superset.
+        const url = previewUrl(port, "/");
+        this.emit("server-ready", port, url);
+        this.emit("port", port, "open", url);
         opts.onServerReady?.(port);
+      },
+      onServerClose: (port) => {
+        this.emit("port", port, "close", previewUrl(port, "/"));
       },
       engineWorkerFactory: opts.engineWorkerFactory,
       workerThreadFactory: opts.workerThreadFactory,
@@ -136,6 +155,17 @@ export class FoundryNodeEngine extends EventEmitter {
     }
     const fp = new FoundryNodeEngine(opts);
     if (opts.swUrl) await fp.registerServiceWorker(opts.swUrl);
+    // On-page (window) auto-wire: a previewed iframe posts `__fp`-tagged messages
+    // (the preview client script) to its parent → re-emit as `preview-message`
+    // (P14d/WebContainer parity). When the runtime lives in a worker, the page
+    // relays them via `fp.deliverPreviewMessage(data)` instead.
+    const g = globalThis as { addEventListener?: (t: string, cb: (e: unknown) => void) => void };
+    if (typeof g.addEventListener === "function") {
+      g.addEventListener("message", (e) => {
+        const d = (e as { data?: { __fp?: unknown } }).data;
+        if (d && typeof d === "object" && (d as { __fp?: unknown }).__fp) fp.deliverPreviewMessage(d);
+      });
+    }
     return fp;
   }
 
@@ -191,6 +221,50 @@ export class FoundryNodeEngine extends EventEmitter {
   /** Replace the injected preview script (e.g. a framework's HMR client). */
   setPreviewScript(script: string): void {
     this.proxy.setPreviewScript(script);
+  }
+
+  /** Reload a preview iframe (WebContainer `reloadPreview` parity). Re-navigates
+   *  the iframe so the SW re-fetches from the runtime — `location.reload()` when
+   *  reachable (same-origin preview), else re-assigning `src`. */
+  reloadPreview(iframe: { contentWindow?: { location?: { reload?: () => void } } | null; src?: string }): void {
+    try {
+      const reload = iframe.contentWindow?.location?.reload;
+      if (typeof reload === "function") {
+        reload.call(iframe.contentWindow!.location);
+        return;
+      }
+    } catch {
+      /* cross-origin/detached — fall through to re-assigning src */
+    }
+    if (typeof iframe.src === "string") iframe.src = iframe.src;
+  }
+
+  /** Forward a `postMessage` from a previewed iframe as a `preview-message` event
+   *  (WebContainer parity). Auto-wired on-page by `boot()` for `__fp`-tagged
+   *  messages; call it manually when the runtime runs in a worker and the page
+   *  relays preview messages. */
+  deliverPreviewMessage(data: unknown): void {
+    this.emit("preview-message", data);
+  }
+
+  /** Export the workspace (WebContainer `export` parity), `node_modules` excluded
+   *  by default. `json` → the CR9 snapshot as a JSON string; `binary` → that JSON
+   *  `pako`-deflated (round-trips via inflate+parse); `zip` → a real `.zip` of the
+   *  files (drops into any unzip tool). */
+  export(opts: { format?: ExportFormat; exclude?: string[] } = {}): string | Uint8Array {
+    const snap = this.snapshot(opts.exclude ? { exclude: opts.exclude } : {});
+    switch (opts.format ?? "json") {
+      case "json":
+        return JSON.stringify(snap);
+      case "binary":
+        return deflate(JSON.stringify(snap));
+      case "zip":
+        return zipSync(
+          snap.entries
+            .filter((e) => e.kind === "file" && e.data != null)
+            .map((e) => ({ name: e.path.replace(/^\/+/, ""), bytes: base64ToBytes(e.data as string) })),
+        );
+    }
   }
 
   /** Serialise the workspace to the portable CR9 snapshot. `node_modules` (under

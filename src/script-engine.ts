@@ -68,8 +68,10 @@ export interface EngineOptions {
   /** stdout sink (default: no-op; the SDK/terminal wires this). */
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
-  /** Fired when an in-runtime server starts listening (so a preview opens). */
+  /** Fired when an in-runtime HTTP server starts listening (so a preview opens). */
   onServerReady?: (port: number) => void;
+  /** Fired when any registered server on `port` closes (P14d `port`/close event). */
+  onServerClose?: (port: number) => void;
   /** Factory that creates the engine-worker for `child_process.spawn('node')`.
    *  Production wires the bundler-URL factory (P14); tests inject a bundled
    *  one. Without it, spawning `node` throws (loud). */
@@ -149,7 +151,10 @@ export class ScriptEngine {
         // which aren't navigable and would point a preview at a 426 "Upgrade Required".
         if (this.serverRegistry.hasHttp(port)) opts.onServerReady?.(port);
       },
-      onClose: () => this.process._unref(),
+      onClose: (port) => {
+        this.process._unref();
+        opts.onServerClose?.(port);
+      },
     });
     const http = createHttp(this.serverRegistry);
     this.engineModules.set("http", http);

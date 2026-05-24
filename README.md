@@ -51,7 +51,8 @@ await fp.save("my-workspace");     // persist (IndexedDB + LRU)
 - `fp.snapshot()` / `fp.restore(snap)` — the portable workspace format
 - `fp.save(key)` / `fp.load(key)` — IndexedDB + LRU persistence
 - `fp.createTerminal({ prompt, history })` — an xterm-bindable terminal session
-- events: `output` · `error` · `server-ready` · `exit`
+- `fp.export({ format: 'json'|'binary'|'zip' })` · `fp.reloadPreview(iframe)` · `fp.deliverPreviewMessage(data)` — WebContainer-parity surface (P14d)
+- events: `output` · `error` · `server-ready` · `port` · `preview-message` · `exit`
 
 Lower-level building blocks (`MemoryVolume`, `ScriptEngine`, `Shell`,
 `ProcessManager`, `RequestProxy`, the polyfills, the git/npm engine, the
@@ -82,6 +83,7 @@ pnpm typecheck  # tsc --noEmit
 
 ## Documentation & examples
 
+- [docs/api.md](./docs/api.md) — **full API reference**: every method, boot option, event, the WebContainer-parity API (P14d), and the framework dev-server (worker-spawn) workflow.
 - [docs/how-it-works.md](./docs/how-it-works.md) — architecture (VFS, engine, threading, shell, npm, preview).
 - [docs/service-worker-setup.md](./docs/service-worker-setup.md) — serving `/__sw__.js` + cross-origin isolation (Vite / Next / custom) + the page↔SW preview bridge.
 - [examples/](./examples/) — runnable browser demos: `basic`, `terminal` (xterm), `npm-install`, `http-preview` (live iframe), `three-app` (live WebGL), `snapshot-persistence`. Run with:

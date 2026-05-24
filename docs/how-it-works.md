@@ -121,7 +121,7 @@ A long-running server can run **two ways**: in the runtime engine itself
 (`fp.run` — simple, in-process, fine for a plain server like the `express`
 example), **or in a spawned worker** (`fp.spawn('node', ['dev.js'])`) when it
 needs its own event loop and must not contend with the page — e.g. a **framework
-dev server (Vite + React/Vue/Svelte/Solid)**. A server hosted in a spawned worker
+dev server (Vite + React/Vue)**. A server hosted in a spawned worker
 is exposed back to the preview pipeline by the **cross-thread bridges**: the
 worker announces its HTTP/WebSocket servers, the main thread mirrors remote
 proxies in its registry, and requests/frames stream across the worker boundary
