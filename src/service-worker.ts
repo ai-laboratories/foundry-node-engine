@@ -231,7 +231,21 @@ self.addEventListener('fetch', (event) => {
     if (navPort !== null && clientId) clientPort.set(clientId, navPort);
   }
 
-  const active = clientId && clientPort.has(clientId) ? clientPort.get(clientId) : null;
+  let active = clientId && clientPort.has(clientId) ? clientPort.get(clientId) : null;
+  // Affinity recovery: a non-navigation fetch (XHR/fetch from the previewed app)
+  // whose client has no recorded port — e.g. the worker restarted after the
+  // iframe loaded, dropping its in-memory affinity. The iframe document lives at
+  // /__fp__/p/<port>/…, sent as the Referer for same-origin subrequests, so parse
+  // the port back out of it (and re-record it for this client).
+  if (active === null && event.request.referrer) {
+    try {
+      const refPort = parsePortFromNavigation(new URL(event.request.referrer).pathname);
+      if (refPort !== null) {
+        active = refPort;
+        if (clientId) clientPort.set(clientId, refPort);
+      }
+    } catch (_e) { /* unparseable referrer — fall through to pass-through */ }
+  }
   const target = resolveFetchTarget(url.pathname, url.search, active);
   if (target === null) return; // pass through to the network
 
@@ -241,6 +255,14 @@ self.addEventListener('fetch', (event) => {
     const buf = ['GET', 'HEAD'].includes(event.request.method) ? new Uint8Array(0) : new Uint8Array(await event.request.arrayBuffer());
     const headers = {};
     event.request.headers.forEach((v, k) => { headers[k] = v; });
+    // Content-Length is a forbidden header name, so it is NOT exposed when
+    // iterating request.headers here -- yet body-parser/express.json only parse
+    // a request that typeis.hasBody() considers to have a body, which needs
+    // either content-length or transfer-encoding. We hold the exact body bytes,
+    // so stamp content-length ourselves; otherwise JSON POST bodies arrive as {}.
+    if (buf.length && headers['content-length'] === undefined && headers['transfer-encoding'] === undefined) {
+      headers['content-length'] = String(buf.length);
+    }
     const out = await callRuntime({ method: event.request.method, url: target, headers, body: buf });
     // Every response the SW returns into a previewed iframe MUST carry COEP — the
     // parent is cross-origin-isolated, so a frame without it is blocked outright

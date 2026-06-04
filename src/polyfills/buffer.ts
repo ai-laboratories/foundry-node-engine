@@ -266,6 +266,20 @@ export class Buffer extends Uint8Array {
   writeBigUInt64BE(v: bigint, o = 0): number { this.dv().setBigUint64(o, v, false); return o + 8; }
 }
 
+// Node's real `Buffer` is a plain function whose static methods are ENUMERABLE
+// own properties. ES6 class statics are non-enumerable, which breaks packages
+// that re-export Buffer by copying its statics with `for…in` — notably
+// `safer-buffer`/`safe-buffer` (pulled in by iconv-lite → body-parser). Those
+// loops silently skip every non-enumerable static, handing the consumer a Buffer
+// with no `from`/`alloc`/`isBuffer` (→ "Buffer.isBuffer is not a function" when
+// express.json() decodes a request body). Re-flag the statics enumerable so the
+// copy picks them up, matching Node's behaviour.
+for (const key of Object.getOwnPropertyNames(Buffer)) {
+  if (key === "length" || key === "name" || key === "prototype") continue;
+  const desc = Object.getOwnPropertyDescriptor(Buffer, key);
+  if (desc && desc.enumerable === false) Object.defineProperty(Buffer, key, { ...desc, enumerable: true });
+}
+
 // Reinterpret a Uint8Array's bytes as a Buffer without copying.
 function bytesToBuffer(bytes: Uint8Array): Buffer {
   return new Buffer(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);

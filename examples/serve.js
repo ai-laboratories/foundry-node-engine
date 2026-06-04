@@ -50,6 +50,8 @@ const EXAMPLES = [
   "custom-commands",
   "npm-install",
   "express",
+  "html+express+sqlite",
+  "vite+react+express+sqlite",
   "http-preview",
   "sse-stream",
   "ws-echo",

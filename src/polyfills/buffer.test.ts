@@ -26,6 +26,18 @@ describe("Buffer factories", () => {
     expect(Buffer.isEncoding("utf8")).toBe(true);
     expect(Buffer.isEncoding("nope")).toBe(false);
   });
+
+  it("statics are enumerable so for…in copies survive (safer-buffer/iconv-lite)", () => {
+    // safer-buffer rebuilds Buffer via `for (key in Buffer) Safer[key] = Buffer[key]`.
+    // for…in only sees enumerable props, so the statics must be enumerable or the
+    // copy drops them → "Buffer.isBuffer is not a function" at runtime.
+    const copied: Record<string, unknown> = {};
+    for (const key in Buffer) copied[key] = (Buffer as unknown as Record<string, unknown>)[key];
+    expect(typeof copied.isBuffer).toBe("function");
+    expect(typeof copied.from).toBe("function");
+    expect(typeof copied.alloc).toBe("function");
+    expect(typeof copied.concat).toBe("function");
+  });
 });
 
 describe("encodings round-trip", () => {
