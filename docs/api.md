@@ -107,6 +107,14 @@ preview is immediately reachable. Right for a plain server (e.g. the `express`
 example). Synchronous machinery is legal because `boot()` is designed to run
 inside the runtime worker.
 
+> Two gotchas. (1) `run()` goes through the CJS **module cache**, keyed by path —
+> re-running the *same* entry path returns the cached module **without
+> re-executing** it. To run an updated script, write it to a fresh path (or use
+> `fp.spawn`). (2) `run()` executes on the **calling thread**: a CPU-heavy or
+> request-serving program blocks it. For anything that should stay off the page's
+> main thread (or run in parallel), prefer `fp.spawn` — each spawn gets its own
+> worker.
+
 ```ts
 fp.spawn(command: string, args?: string[], opts?: { cwd?; env? }): ProcessHandle
 ```
@@ -260,6 +268,35 @@ file watcher drives **HMR** over the bridged WebSocket.
 
 A complete, runnable version of this flow lives in the standalone repo's
 `examples/lib/framework-harness.js` (react / vue / shadcn).
+
+### Multiple servers / multiple workers
+
+Each long-running `fp.spawn` runs in its **own** worker, so a full-stack app can
+split a frontend and a backend across threads — e.g. a Vite dev server and an
+Express + SQLite API:
+
+```ts
+const web = fp.spawn("node", ["/app/dev-vite.js"], { env: esbuildEnv }); // worker 1 → :5173
+const api = fp.spawn("node", ["/app/server.js"]);                        // worker 2 → :3000
+
+const want = new Set([5173, 3000]);
+fp.on("server-ready", (port) => { want.delete(port); if (!want.size) iframe.src = previewUrl(5173, "/"); });
+```
+
+Both workers mirror their `listen()` into the **main** registry, so the SW can
+preview either. **Cross-worker note:** the two servers have *separate* engines +
+registries, so an in-process call (e.g. Vite's `server.proxy` → `localhost:3000`)
+won't cross the thread boundary. Have the frontend reach the API through the
+engine's preview path instead — the SW dispatches `/__fp__/p/<port>/…` straight
+to that port's (mirrored) server regardless of client affinity:
+
+```js
+// in the React/Vue app previewed on :5173 — call the API worker on :3000
+fetch("/__fp__/p/3000/api/projects")
+```
+
+Runnable: `examples/html+express+sqlite` (single server) and
+`examples/vite+react+express+sqlite` (two workers + cross-thread fetch).
 
 ---
 

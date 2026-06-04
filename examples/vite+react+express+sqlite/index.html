@@ -34,8 +34,9 @@
 
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, createInlineWorker, proxyForRegistry, createProxyBridge, createWsBridge, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
 
       const logEl = document.getElementById("log");
       const status = (t) => (document.getElementById("status").textContent = t);
@@ -44,31 +45,6 @@
         row.className = cls; row.textContent = t; logEl.appendChild(row); logEl.scrollTop = logEl.scrollHeight;
         console.log("[host]", t);
       };
-
-      // Bind the runtime's proxy (HTTP + WebSocket, for Vite HMR) to the
-      // CONTROLLING service worker, re-arming on controllerchange / fp:need-bind.
-      async function bindRuntimeToServiceWorker(fp) {
-        const httpBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
-        const wsBridge = createWsBridge(fp.getEngine().getWsModule());
-        await navigator.serviceWorker.ready;
-        const bind = () => {
-          const sw = navigator.serviceWorker.controller;
-          if (!sw) return;
-          const channel = new MessageChannel();
-          const post = (msg) => channel.port1.postMessage(msg);
-          channel.port1.onmessage = (e) => {
-            const d = e.data || {};
-            if (typeof d.type === "string" && d.type.indexOf("ws:") === 0) wsBridge(d, post);
-            else httpBridge(d, post);
-          };
-          sw.postMessage({ type: "fp:bind" }, [channel.port2]);
-        };
-        bind();
-        navigator.serviceWorker.addEventListener("controllerchange", bind);
-        navigator.serviceWorker.addEventListener("message", (e) => {
-          if (e.data && e.data.type === "fp:need-bind") bind();
-        });
-      }
 
       try {
         if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
@@ -95,14 +71,14 @@
         fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "dim"));
 
         status("npm install vite + react + express + sql.js … (real install — can take a while)");
-        log("$ npm install vite react react-dom express sql.js", "info");
-        // No @vitejs/plugin-react: JSX is transformed by Vite's built-in esbuild
-        // (see vite.config.js) — the Babel plugin doesn't resolve under the engine.
-        const inst = await fp.install(["vite@^7", "react@^19", "react-dom@^19", "express", "sql.js"]);
+        log("$ npm install vite @vitejs/plugin-react react react-dom express sql.js", "info");
+        // @vitejs/plugin-react gives React Fast Refresh (state-preserving HMR).
+        const inst = await fp.install(["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19", "express", "sql.js"]);
         if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
         log("install done ✓", "stdout");
 
-        await bindRuntimeToServiceWorker(fp);
+        // ws: true also wires the WebSocket bridge — Vite's HMR rides it.
+        await bindRuntimeToServiceWorker(fp, { ws: true });
 
         // Wait for BOTH servers to announce (mirrored from their workers into the
         // main registry). The preview targets Vite (:5173); the API is on :3000.

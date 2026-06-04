@@ -15,6 +15,10 @@ export default function App() {
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState("planning");
   const [msg, setMsg] = useState("loading…");
+  // Fast Refresh probe: click to bump the count, then edit this file (e.g. change
+  // the heading below). With working HMR the count SURVIVES the edit; a full page
+  // reload would reset it to 0.
+  const [count, setCount] = useState(0);
 
   const load = async () => {
     const res = await fetch(API);
@@ -57,6 +61,15 @@ export default function App() {
       <p style={{ color: "#667", fontSize: 13, marginBottom: 18 }}>
         React (Vite worker) → fetch → Express API + SQLite (a second worker thread).
       </p>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 12, background: "#fff7ed", border: "1px solid #fcd9b6", borderRadius: 10, padding: "12px 14px", marginBottom: 18 }}>
+        <button onClick={() => setCount((c) => c + 1)} style={{ padding: "8px 14px", border: 0, borderRadius: 7, background: "#f59e0b", color: "#fff", fontWeight: 700, cursor: "pointer" }}>
+          count is {count}
+        </button>
+        <span style={{ fontSize: 12.5, color: "#92590b" }}>
+          HMR probe — bump this, then edit <code>App.jsx</code>. If the count survives, Fast Refresh works. 🔥
+        </span>
+      </div>
 
       <form onSubmit={submit} style={{ display: "grid", gap: 10, background: "#f4f6fb", border: "1px solid #dce3f0", borderRadius: 10, padding: 16 }}>
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} placeholder="Project name" style={{ padding: 9, borderRadius: 7, border: "1px solid #cfd8ea" }} />

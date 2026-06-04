@@ -109,17 +109,37 @@ const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files: { /* … *
 // 1) a proxy over this runtime's server registry
 const proxy = proxyForRegistry(fp.getEngine().getServerRegistry());
 
-// 2) hand the SW a port; answer its requests via the proxy
-await navigator.serviceWorker.ready;
-const channel = new MessageChannel();
+// 2) hand the SW a port; answer its requests via the proxy. Bind to the
+//    CONTROLLING worker and RE-ARM on controllerchange / fp:need-bind — the SW
+//    can update/restart independently, and `controller` may still be null the
+//    instant `ready` resolves (e.g. right after an Unregister + reload).
 const bridge = createProxyBridge(proxy);
-channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
-navigator.serviceWorker.controller.postMessage({ type: "fp:bind" }, [channel.port2]);
+await navigator.serviceWorker.ready;
+const bind = () => {
+  const sw = navigator.serviceWorker.controller;
+  if (!sw) return;                          // not controlled yet — controllerchange will fire
+  const channel = new MessageChannel();
+  channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
+  sw.postMessage({ type: "fp:bind" }, [channel.port2]);
+};
+bind();
+navigator.serviceWorker.addEventListener("controllerchange", bind);
+navigator.serviceWorker.addEventListener("message", (e) => {
+  if (e.data?.type === "fp:need-bind") bind();   // SW restarted → re-arm it
+});
 
 // 3) point an iframe at the preview URL once the server is listening
 fp.run("/app/server.js");                  // listens on, say, 3000
 iframe.src = previewUrl(3000, "/");        // → /__fp__/p/3000/
 ```
+
+The previewed app can issue **`POST`/`PUT` with a request body** and client-side
+`fetch`/XHR freely — the SW forwards the method, headers, and body to the
+runtime (stamping `Content-Length` itself, since it's a forbidden header the
+browser hides from the SW, so `express.json()` and other body parsers see the
+body). A relative call like `fetch('/api/x')` from the iframe routes to the
+app's own server via the client→port affinity recorded on its navigation (and
+recovered from the `Referer` if the SW restarted mid-session).
 
 ## Common failure: "ServiceWorker registration failed"
 

@@ -21,8 +21,9 @@
 
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
       const status = (t) => (document.getElementById("status").textContent = t);
 
       try {
@@ -33,15 +34,10 @@
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
 
         // Forward the service worker's requests through this runtime's proxy. The
-        // bridge now streams the reply back as head → chunk* → end (P14a), so the
-        // SW reconstructs a streaming Response and the iframe's EventSource fires
-        // per event rather than waiting for a (never-arriving) end.
-        const proxy = proxyForRegistry(fp.getEngine().getServerRegistry());
-        const reg = await navigator.serviceWorker.ready;
-        const channel = new MessageChannel();
-        const bridge = createProxyBridge(proxy);
-        channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
-        reg.active.postMessage({ type: "fp:bind" }, [channel.port2]);
+        // bridge streams the reply back as head → chunk* → end (P14a), so the SW
+        // reconstructs a streaming Response and the iframe's EventSource fires per
+        // event rather than waiting for a (never-arriving) end.
+        await bindRuntimeToServiceWorker(fp);
 
         fp.run("/app/server.js");
         status("SSE server on :" + fp.port() + " — events should appear once per second below");

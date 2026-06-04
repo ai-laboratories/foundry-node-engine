@@ -54,13 +54,17 @@ async function bindRuntimeToServiceWorker(wire) {
   });
 }
 
-// Append a status line to the on-page log (and console).
+// Append a status line to the on-page log (and console). The dev-server boot
+// (with FP_WORKER_TRACE) can emit thousands of lines; cap the DOM to the most
+// recent MAX_ROWS so the page never freezes under an unbounded node count.
+const MAX_ROWS = 300;
 function makeLog(el) {
   return (text, cls = "info") => {
     const row = document.createElement("div");
     row.className = cls;
     row.textContent = text;
     el.appendChild(row);
+    while (el.childElementCount > MAX_ROWS) el.removeChild(el.firstChild);
     el.scrollTop = el.scrollHeight;
     // eslint-disable-next-line no-console
     console.log("[harness]", text);
@@ -146,10 +150,15 @@ export async function runFramework(cfg) {
           process.exitCode = 1;
         });
       `;
-      fp.fs.writeFileSync('/app/sqlite-op.js', script);
+      // Unique path per request: fp.run() goes through the CommonJS module
+      // loader, which caches by filename and will NOT re-execute a path it has
+      // already run. Reusing /app/sqlite-op.js makes every request after the
+      // first a silent no-op (no response file → timeout). The nonce keeps it fresh.
+      const scriptPath = `/app/sqlite-op-${nonce}.js`;
+      fp.fs.writeFileSync(scriptPath, script);
       // kick the op off; it will write a per-request response file when done
       log(`sqlite:req -> ${respFile}`, "info");
-      fp.run('/app/sqlite-op.js');
+      fp.run(scriptPath);
       for (let i = 0; i < 800; i++) {
         // wait up to ~40s for the sqlite worker script to write the response
         if (fp.fs.existsSync(respFile)) {

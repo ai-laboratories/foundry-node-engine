@@ -48,10 +48,24 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
   // Parse JSON bodies, but cap the size — an unbounded body is a trivial DoS.
   app.use(express.json({ limit: "16kb" }));
 
-  // Serve the static front end (a normal .html file seeded into the VFS). Read
-  // once at boot; for a real app you'd use express.static on a build dir.
-  const indexHtml = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
-  app.get("/", (_req, res) => res.type("html").send(indexHtml));
+  // Serve the static front end (a normal .html file in the VFS). Read FRESH on
+  // each request so an edit to the file shows up on the next load.
+  const PAGE = path.join(__dirname, "public", "index.html");
+  app.get("/", (_req, res) => res.type("html").send(fs.readFileSync(PAGE, "utf8")));
+
+  // --- Live reload (no framework) -----------------------------------------
+  // An SSE channel the page subscribes to; fs.watch fires on every edit to the
+  // page (the host rewrites it in the VFS), and we tell open clients to reload.
+  const clients = new Set();
+  app.get("/__livereload", (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+    res.write("data: connected\n\n");
+    clients.add(res);
+    res.on("close", () => clients.delete(res));
+  });
+  fs.watch(PAGE, () => {
+    for (const res of clients) res.write("data: reload\n\n");
+  });
 
   // READ — return every project as JSON.
   app.get("/api/projects", (_req, res) => {

@@ -21,8 +21,9 @@
 
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
       const status = (t) => (document.getElementById("status").textContent = t);
 
       try {
@@ -33,15 +34,10 @@
         const files = await loadFiles("./app/", { "/app/server.js": "server.js", "/app/client.js": "client.js" });
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
 
-        // Answer the service worker's forwarded requests via a proxy over this runtime.
-        const proxy = proxyForRegistry(fp.getEngine().getServerRegistry());
-        const reg = await navigator.serviceWorker.ready; // resolves to the active registration
-        const channel = new MessageChannel();
-        const bridge = createProxyBridge(proxy);
-        channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
-        // Bind to the active SW (avoids the page-not-yet-controlled race); the
-        // iframe is a fresh in-scope client, so the SW intercepts its requests.
-        reg.active.postMessage({ type: "fp:bind" }, [channel.port2]);
+        // Answer the service worker's forwarded requests via a proxy over this
+        // runtime. The helper binds to the controlling SW and re-arms if it
+        // restarts (avoids the page-not-yet-controlled race). See lib/sw-bind.js.
+        await bindRuntimeToServiceWorker(fp);
 
         fp.run("/app/server.js");
         status("server listening on :" + fp.port() + " — previewing " + previewUrl(3000, "/"));

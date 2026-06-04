@@ -23,33 +23,15 @@
       This is the foundation for secure DB writes + reads. (Needs network + a Chromium browser.)
     </p>
     <div id="status">starting…</div>
+    <button id="edit" style="margin:0 0 10px;padding:7px 12px;border:0;border-radius:6px;background:#284;color:#dfe;cursor:pointer;display:none">✏️ Edit the page (live-reload demo)</button>
     <iframe id="preview" title="projects app preview"></iframe>
 
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, createInlineWorker, proxyForRegistry, createProxyBridge, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
       const status = (t) => (document.getElementById("status").textContent = t);
-
-      // Bind the runtime's request proxy to the CONTROLLING service worker, and
-      // re-arm on controllerchange / fp:need-bind (the SW restarts independently).
-      // Uses navigator.serviceWorker.controller (not reg.active) so we only bind
-      // once a worker is actually controlling this page.
-      async function bindRuntimeToServiceWorker(bridge) {
-        await navigator.serviceWorker.ready;
-        const bind = () => {
-          const sw = navigator.serviceWorker.controller;
-          if (!sw) return; // not controlled yet — controllerchange will fire
-          const channel = new MessageChannel();
-          channel.port1.onmessage = (e) => bridge(e.data, (msg) => channel.port1.postMessage(msg));
-          sw.postMessage({ type: "fp:bind" }, [channel.port2]);
-        };
-        bind();
-        navigator.serviceWorker.addEventListener("controllerchange", bind);
-        navigator.serviceWorker.addEventListener("message", (e) => {
-          if (e.data && e.data.type === "fp:need-bind") bind();
-        });
-      }
 
       try {
         if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
@@ -80,8 +62,7 @@
 
         // Bridge the (main-thread) server registry — where the worker's listen()
         // is mirrored — to the service worker, so the iframe's GET/POST route in.
-        const bridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
-        await bindRuntimeToServiceWorker(bridge);
+        await bindRuntimeToServiceWorker(fp);
 
         // server-ready fires when the worker's listen(3000) is mirrored into the
         // main registry. sql.js initialises asynchronously before app.listen(),
@@ -95,6 +76,21 @@
 
         status("✅ express listening on :3000 (worker thread) — previewing");
         document.getElementById("preview").src = previewUrl(3000, "/");
+
+        // Live-reload demo: rewrite the served page IN THE VFS (bump its rev
+        // marker). The change feed reaches the worker → server.js's fs.watch
+        // fires → it pushes an SSE "reload" → the iframe reloads automatically.
+        const PAGE = "/app/public/index.html";
+        const editBtn = document.getElementById("edit");
+        editBtn.style.display = "inline-block";
+        let rev = 0;
+        editBtn.addEventListener("click", () => {
+          rev++;
+          const src = fp.fs.readFileSync(PAGE, "utf8");
+          const next = src.replace(/\(rev \d+\)/, `(rev ${rev})`);
+          fp.fs.writeFileSync(PAGE, next);
+          status(`edited the page in the VFS → rev ${rev}; the iframe should auto-reload`);
+        });
       } catch (e) {
         status("ERROR: " + (e && e.message));
         console.error(e);
