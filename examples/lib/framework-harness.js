@@ -79,6 +79,7 @@ function makeLog(el) {
  */
 export async function runFramework(cfg) {
   const logEl = document.getElementById("log");
+  const preview = document.getElementById("preview");
   const log = makeLog(logEl);
   const setStatus = (t) => (document.getElementById("status").textContent = t);
 
@@ -104,9 +105,82 @@ export async function runFramework(cfg) {
     // exercise the API: `port` (server open/close) + `preview-message` (the
     // previewed iframe's console/errors, posted by the injected preview client).
     fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "info"));
+
+    async function runSqliteRequest(req) {
+      const action = req && req.action ? String(req.action) : "list";
+      const name = req && typeof req.name === "string" ? req.name : "";
+      const payload = JSON.stringify({ action, name });
+      const nonce = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+      const respFile = `/project/sqlite-response-${nonce}.json`;
+      const script = `
+        const fs = require('fs');
+        const initSqlJs = require('sql.js');
+        const req = ${payload};
+        (async () => {
+          const dbPath = '/project/app.db';
+          const respPath = '${respFile}';
+          fs.mkdirSync('/project', { recursive: true });
+          if (fs.existsSync(respPath)) fs.unlinkSync(respPath);
+          const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+          const SQL = await initSqlJs({ wasmBinary: fs.readFileSync(wasmPath) });
+          let db;
+          if (fs.existsSync(dbPath)) {
+            db = new SQL.Database(fs.readFileSync(dbPath));
+          } else {
+            db = new SQL.Database();
+          }
+          db.run('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+          if (req.action === 'add' && req.name) {
+            db.run('INSERT INTO items (name) VALUES (?)', [req.name]);
+          }
+          const rows = db.exec('SELECT id, name FROM items ORDER BY id');
+          const bytes = db.export();
+          fs.writeFileSync(dbPath, Buffer.from(bytes));
+          const resp = { ok: true, action: req.action, name: req.name || '', rows, dbSize: fs.statSync(dbPath).size };
+          fs.writeFileSync(respPath, JSON.stringify(resp));
+          console.log('sqlite', req.action, JSON.stringify(resp));
+        })().catch((err) => {
+          const resp = { ok: false, action: req.action, name: req.name || '', error: String(err && (err.stack || err.message) || err) };
+          fs.writeFileSync('${respFile}', JSON.stringify(resp));
+          console.error(resp.error);
+          process.exitCode = 1;
+        });
+      `;
+      fp.fs.writeFileSync('/app/sqlite-op.js', script);
+      // kick the op off; it will write a per-request response file when done
+      log(`sqlite:req -> ${respFile}`, "info");
+      fp.run('/app/sqlite-op.js');
+      for (let i = 0; i < 800; i++) {
+        // wait up to ~40s for the sqlite worker script to write the response
+        if (fp.fs.existsSync(respFile)) {
+          const resp = JSON.parse(fp.fs.readFileSync(respFile, 'utf8'));
+          preview?.contentWindow?.postMessage({ __fneSqlite: resp }, "*");
+          return resp;
+        }
+        if (i % 200 === 0) {
+          try {
+            const files = fp.fs.existsSync('/project') ? fp.fs.readdirSync('/project') : [];
+            log(`sqlite: waiting for ${respFile}; /project contains: ${files.join(', ')}`, "dim");
+          } catch (e) {
+            log(`sqlite: readdir /project failed: ${String(e && (e.stack || e.message) || e)}`, "stderr");
+          }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('timed out waiting for sqlite response');
+    }
+
     fp.on("preview-message", (d) => {
-      const m = d && d.type === "console" ? `[preview console.${d.level}] ${(d.args || []).join(" ")}` : `[preview ${d && d.type}] ${(d && (d.message || d.url)) || ""}`;
-      log(m.slice(0, 300), d && d.type === "error" ? "stderr" : "stdout");
+      const payload = d && typeof d === "object" && d.__fp ? d.__fp : d;
+      if (payload && payload.type === "sqlite") {
+        void runSqliteRequest(payload).catch((err) => {
+          log(`sqlite bridge error: ${err && (err.stack || err.message) || err}`, "stderr");
+          preview?.contentWindow?.postMessage({ __fneSqlite: { ok: false, error: String(err && (err.stack || err.message) || err) } }, "*");
+        });
+        return;
+      }
+      const m = payload && payload.type === "console" ? `[preview console.${payload.level}] ${(payload.args || []).join(" ")}` : `[preview ${payload && payload.type}] ${(payload && (payload.message || payload.url)) || ""}`;
+      log(m.slice(0, 300), payload && payload.type === "error" ? "stderr" : "stdout");
     });
 
     // Install on the main engine (writes node_modules into the shared VFS the

@@ -64,6 +64,7 @@ const EXAMPLES = [
   "process-stream",
   "worker-threads",
   "multi-boot",
+  "sqlite-wasm",
   "snapshot-persistence",
 ];
 const INDEX = `<!doctype html><meta charset="utf-8"><title>FoundryNodeEngine examples</title>
