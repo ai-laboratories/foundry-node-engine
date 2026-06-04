@@ -87,6 +87,31 @@ describe("install() — transitive resolution + hoist + conflict-nesting", () =>
     expect(logs.some((l) => l.startsWith("added "))).toBe(true);
   });
 
+  it("resolves npm-alias deps (`npm:realpkg@range`) into the alias directory", async () => {
+    // The pattern cliui/yargs use — e.g. "wrap-ansi-cjs": "npm:wrap-ansi@^7.0.0".
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app", { recursive: true });
+    vol.writeFileSync(
+      "/app/package.json",
+      JSON.stringify({ name: "myapp", version: "1.0.0", dependencies: { host: "^1.0.0" } }),
+    );
+
+    const fetchImpl = defineRegistry({
+      "host@1.0.0": { deps: { "wrap-ansi-cjs": "npm:wrap-ansi@^7.0.0" }, index: "module.exports = require('wrap-ansi-cjs');" },
+      "wrap-ansi@7.0.1": { index: "module.exports = 'wrap-ansi-v7';" },
+    });
+
+    const installer = new PackageInstaller({ registry: REG, fetchImpl });
+    await installer.install({ cwd: "/app", packages: [], dev: false, global: false, ctx: ctxFor(vol), onLog: () => {} });
+
+    // wrap-ansi's files land in the ALIAS directory, with wrap-ansi's version.
+    expect(JSON.parse(vol.readFileSync("/app/node_modules/wrap-ansi-cjs/package.json", "utf8")).version).toBe("7.0.1");
+    // …and require() of the alias resolves to the real package.
+    const engine = new ScriptEngine(vol, { cwd: "/app" });
+    vol.writeFileSync("/app/main.js", "module.exports = require('host');");
+    expect(engine.runFile("/app/main.js")).toBe("wrap-ansi-v7");
+  });
+
   it("explicit install writes the dependency into package.json", async () => {
     const vol = new MemoryVolume();
     vol.mkdirSync("/app", { recursive: true });

@@ -90,7 +90,7 @@ pnpm typecheck  # tsc --noEmit
 - [docs/api.md](./docs/api.md) — **full API reference**: every method, boot option, event, the WebContainer-parity API (P14d), and the framework dev-server (worker-spawn) workflow.
 - [docs/how-it-works.md](./docs/how-it-works.md) — architecture (VFS, engine, threading, shell, npm, preview).
 - [docs/service-worker-setup.md](./docs/service-worker-setup.md) — serving `/__sw__.js` + cross-origin isolation (Vite / Next / custom) + the page↔SW preview bridge.
-- [examples/](./examples/) — runnable browser demos: `basic`, `terminal` (xterm), `npm-install`, `http-preview` (live iframe), `three-app` (live WebGL), `snapshot-persistence`, and full-stack data apps — `html+express+sqlite` (form → Express → parameterized SQLite) and `vite+react+express+sqlite` (React/Vite + Express/SQLite across **two worker threads**). Run with:
+- [examples/](./examples/) — runnable browser demos: `basic`, `terminal` (xterm), `npm-install`, `http-preview` (live iframe), `three-app` (live WebGL), `snapshot-persistence`, and full-stack data apps — `html+express+sqlite` (form → Express → parameterized SQLite) and `vite+react+express+sqlite` / `vite+vue+express+sqlite` (React or Vue + Express/SQLite across **two worker threads**). Run with:
 
   ```bash
   pnpm build && node examples/serve.js   # → http://localhost:4400

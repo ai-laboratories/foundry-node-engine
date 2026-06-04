@@ -66,8 +66,13 @@ export class RegistryClient {
   async packument(name: string): Promise<Packument> {
     const cached = this.packuments.get(name);
     if (cached) return cached;
+    // Abbreviated packument (npm's install-v1 format): only the install-relevant
+    // fields (versions → dependencies + dist.tarball, dist-tags), NOT the full
+    // doc with every README/maintainer/etc. Often 10–50× smaller for big packages
+    // — the single biggest lever on install speed for heavy trees (Nuxt, Next).
+    // The registry falls back to the full doc if it doesn't support it.
     const res = await this.fetcher(`${this.registry}/${this.encodeName(name)}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/vnd.npm.install-v1+json, application/json" },
     });
     if (!res.ok) throw new Error(`npm: ${name} — registry returned ${res.status} ${res.statusText}`);
     const doc = (await res.json()) as Packument;

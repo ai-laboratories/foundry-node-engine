@@ -37,14 +37,12 @@
       import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
+      import { makeBatchedLog } from "../lib/log.js";
 
-      const logEl = document.getElementById("log");
       const status = (t) => (document.getElementById("status").textContent = t);
-      const log = (t, cls = "info") => {
-        const row = document.createElement("div");
-        row.className = cls; row.textContent = t; logEl.appendChild(row); logEl.scrollTop = logEl.scrollHeight;
-        console.log("[host]", t);
-      };
+      // Batched renderer (lib/log.js) — full per-line narration without layout
+      // thrash, so the FP_WORKER_TRACE flood from both workers stays smooth.
+      const log = makeBatchedLog(document.getElementById("log"));
 
       try {
         if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
@@ -93,9 +91,13 @@
         // The Vite worker needs absolute esbuild-wasm asset URLs (a worker realm
         // has no import map). The API worker doesn't transform anything.
         const origin = location.origin;
+        // FP_WORKER_TRACE narrates every VFS op of each worker (full visibility
+        // into the Vite boot + the API). `?quiet` turns it off.
+        const TRACE = new URLSearchParams(location.search).has("quiet") ? {} : { FP_WORKER_TRACE: "1" };
         const viteEnv = {
           FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
           FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
+          ...TRACE,
         };
 
         status("spawning two workers: Vite (:5173) + Express/SQLite (:3000)…");
@@ -105,7 +107,7 @@
         vite.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
         log("$ node server.js     (worker 2 — Express + SQLite API)", "info");
-        const api = fp.spawn("node", ["/app/server.js"]);
+        const api = fp.spawn("node", ["/app/server.js"], { env: TRACE });
         api.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         api.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 

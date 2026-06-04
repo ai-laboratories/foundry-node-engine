@@ -158,6 +158,9 @@ function exit(code: number): void {
 // on, the worker narrates its lifecycle + every VFS op to the parent's stderr, so
 // a hang shows the exact last step taken (the file read / phase it stalled on).
 let traceOn = false;
+// One message per op — FULL fidelity (the page renders each as its own line). The
+// page side coalesces the DOM writes per animation frame so this volume of lines
+// doesn't thrash layout (see the example harness's batched `makeLog`).
 const trace = (m: string): void => {
   if (traceOn) post({ type: "stderr", data: "[worker] " + m });
 };

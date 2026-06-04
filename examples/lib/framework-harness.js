@@ -21,6 +21,7 @@ import {
   configureBrowserTransform,
   createInlineWorker,
 } from "/dist/browser.js";
+import { makeBatchedLog } from "./log.js";
 
 // esbuild-wasm is external to the bundle, so tell the transformer where its wasm
 // binary is served (same-origin, by serve.js). The `esbuild-wasm` JS module
@@ -54,22 +55,10 @@ async function bindRuntimeToServiceWorker(wire) {
   });
 }
 
-// Append a status line to the on-page log (and console). The dev-server boot
-// (with FP_WORKER_TRACE) can emit thousands of lines; cap the DOM to the most
-// recent MAX_ROWS so the page never freezes under an unbounded node count.
-const MAX_ROWS = 300;
-function makeLog(el) {
-  return (text, cls = "info") => {
-    const row = document.createElement("div");
-    row.className = cls;
-    row.textContent = text;
-    el.appendChild(row);
-    while (el.childElementCount > MAX_ROWS) el.removeChild(el.firstChild);
-    el.scrollTop = el.scrollHeight;
-    // eslint-disable-next-line no-console
-    console.log("[harness]", text);
-  };
-}
+// The on-page log uses the shared batched renderer (lib/log.js): one <div> per
+// line (full, un-compacted narration) but coalesced into one DOM insert per
+// frame, so FP_WORKER_TRACE's per-VFS-op volume doesn't thrash layout.
+const makeLog = (el) => makeBatchedLog(el);
 
 /**
  * @param {object} cfg
@@ -234,7 +223,11 @@ export async function runFramework(cfg) {
     const env = {
       FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
       FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
-      FP_WORKER_TRACE: "1", // full visibility: narrate lifecycle + every VFS op
+      // Narrate EVERY VFS op so a stuck boot shows exactly where it stalled. The
+      // worker now BATCHES these emits and the page renders them rAF-coalesced
+      // (see makeLog), so full visibility no longer costs the per-op flood it used
+      // to. Set `?quiet` to turn the narration off entirely.
+      ...(new URLSearchParams(location.search).has("quiet") ? {} : { FP_WORKER_TRACE: "1" }),
     };
 
     setStatus("spawning the dev server (own worker thread)…");

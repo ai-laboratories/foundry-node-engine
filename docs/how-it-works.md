@@ -82,7 +82,12 @@ command substitution, and a command set: file-ops (`ls`/`cat`/`cp`/…), text
 `fp.install(['react'])` (or `npm install` in the shell) fetches packuments +
 tarballs from the npm registry, resolves semver, extracts the `.tgz` (gzip via
 pako + ustar), and writes the tree into the VFS `node_modules` — after which the
-ScriptEngine resolver `require()`s it like Node would.
+ScriptEngine resolver `require()`s it like Node would. It walks the graph one
+**level at a time with bounded concurrency** (≤12 in-flight resolves/downloads)
+and requests npm's **abbreviated packuments** (install-only metadata, far smaller
+than the full doc), so big trees install fast; the hoist/nest layout stays
+identical to a serial install. **npm aliases** (`"x": "npm:real@range"`) resolve
+the real package under the alias directory.
 
 ### RequestProxy + service worker — live preview
 When the app calls `server.listen(3000)`, the server registers in the engine's

@@ -11,6 +11,8 @@
       p { font-size: 13px; color: #8aa; margin: 6px 0 12px; max-width: 820px; }
       code { color: #7cf; }
       #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; white-space: pre-wrap; }
+      #log { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 12px; max-height: 180px; overflow: auto; font-size: 12px; line-height: 1.5; margin-bottom: 12px; white-space: pre-wrap; }
+      #log .info { color: #7cf; } #log .stdout { color: #a8e6a3; } #log .stderr { color: #e68a8a; }
       iframe { width: 100%; height: 620px; border: 1px solid #283; border-radius: 8px; background: #fff; }
     </style>
   </head>
@@ -24,6 +26,7 @@
     </p>
     <div id="status">starting…</div>
     <button id="edit" style="margin:0 0 10px;padding:7px 12px;border:0;border-radius:6px;background:#284;color:#dfe;cursor:pointer;display:none">✏️ Edit the page (live-reload demo)</button>
+    <div id="log"></div>
     <iframe id="preview" title="projects app preview"></iframe>
 
     <script src="../lib/debug.js"></script>
@@ -31,7 +34,10 @@
       import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
+      import { makeBatchedLog } from "../lib/log.js";
       const status = (t) => (document.getElementById("status").textContent = t);
+      // Full per-line worker narration, batched per frame (lib/log.js).
+      const log = makeBatchedLog(document.getElementById("log"));
 
       try {
         if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
@@ -69,9 +75,11 @@
         // so wait for the event rather than assuming the server is already up.
         const ready = new Promise((resolve) => fp.on("server-ready", (port) => port === 3000 && resolve(port)));
         status("spawning the server on its own worker thread…");
-        const proc = fp.spawn("node", ["/app/server.js"]);
-        proc.on("output", (t) => console.log("[server]", String(t).replace(/\n$/, "")));
-        proc.on("error", (t) => console.error("[server]", String(t).replace(/\n$/, "")));
+        // FP_WORKER_TRACE narrates every VFS op of the server worker; `?quiet` off.
+        const TRACE = new URLSearchParams(location.search).has("quiet") ? {} : { FP_WORKER_TRACE: "1" };
+        const proc = fp.spawn("node", ["/app/server.js"], { env: TRACE });
+        proc.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        proc.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
         await ready;
 
         status("✅ express listening on :3000 (worker thread) — previewing");

@@ -131,7 +131,17 @@ await fp.install(packages: string[], opts?: { dev?: boolean }):
   Promise<{ stdout: string; stderr: string; exitCode: number }>
 ```
 In-browser `npm install` (network + extract into the VFS `node_modules`). Check
-`exitCode === 0`.
+`exitCode === 0`. The same installer backs `npm install` in the shell, so any
+package — `vite`, `react`, `vue`, `express`, `nuxt` — installs the same way.
+
+The resolver walks the dependency graph **a level at a time, with up to 12
+concurrent** packument resolves + tarball downloads, and fetches npm's
+**abbreviated packuments** (only the install-relevant metadata, often 10–50×
+smaller than the full doc) — so heavy trees (Nuxt, Next) install much faster. The
+hoist/nest decision stays sequential, so the `node_modules` layout is identical
+to a serial install. **npm aliases** are supported: a dependency value like
+`"wrap-ansi-cjs": "npm:wrap-ansi@^7.0.0"` resolves the real package under the
+alias directory (the pattern `cliui`/`yargs` use, required by many tools).
 
 ### Preview & ports
 
