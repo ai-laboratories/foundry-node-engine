@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FoundryNodeEngine — Vite + Vue + Express + SQLite</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
+      h1 { font-size: 18px; color: #fff; }
+      p { font-size: 13px; color: #8aa; margin: 6px 0 10px; max-width: 860px; }
+      code { color: #7cf; }
+      .note { background: #1a1530; border: 1px solid #5a3; border-left: 3px solid #fc6; border-radius: 6px; padding: 10px 12px; font-size: 12.5px; color: #fd9; margin-bottom: 12px; max-width: 860px; }
+      #status { font-size: 12.5px; color: #7cf; margin-bottom: 8px; min-height: 18px; }
+      #log { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 12px; max-height: 200px; overflow: auto; font-size: 12px; line-height: 1.55; margin-bottom: 12px; white-space: pre-wrap; }
+      #log .info { color: #7cf; } #log .stdout { color: #a8e6a3; } #log .stderr { color: #e68a8a; } #log .dim { color: #678; }
+      iframe { width: 100%; height: 560px; border: 1px solid #283; border-radius: 8px; background: #fff; }
+    </style>
+    <!-- esbuild-wasm (left external from the bundle) loaded same-origin for Vite. -->
+    <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
+  </head>
+  <body>
+    <h1>FoundryNodeEngine — Vite + Vue + Express + SQLite (two worker threads)</h1>
+    <p>
+      A full-stack app split across <strong>two worker threads</strong>: the <strong>Vite</strong> dev server (Vue + HMR)
+      runs on one worker (<code>:5173</code>, previewed below); the <strong>Express + SQLite</strong> API runs on a
+      second worker (<code>:3000</code>). The Vue app fetches the API across the thread boundary via the engine's
+      preview route. The page's main thread does none of this work. (Needs network + a Chromium browser.)
+    </p>
+    <div class="note">⚠ <b>STATUS-SURFACING HARNESS.</b> Real dev-server boots are iterative — the log shows exactly how far it gets. Working = the projects app renders in the frame and submissions persist to SQLite.</div>
+    <div id="status">starting…</div>
+    <div id="log"></div>
+    <iframe id="preview" title="vite+vue+express+sqlite preview"></iframe>
+
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
+      import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
+
+      const logEl = document.getElementById("log");
+      const status = (t) => (document.getElementById("status").textContent = t);
+      const log = (t, cls = "info") => {
+        const row = document.createElement("div");
+        row.className = cls; row.textContent = t; logEl.appendChild(row); logEl.scrollTop = logEl.scrollHeight;
+        console.log("[host]", t);
+      };
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+
+        const files = await loadFiles("./app/", {
+          "/app/package.json": "package.json",
+          "/app/vite.config.js": "vite.config.js",
+          "/app/index.html": "index.html",
+          "/app/src/main.js": "src/main.js",
+          "/app/src/App.vue": "src/App.vue",
+          "/app/dev-vite.js": "dev-vite.js",
+          "/app/server.js": "server.js",
+        });
+
+        status("booting engine…");
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({
+          swUrl: "/__sw__.js",
+          files,
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+        });
+        fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+        fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "dim"));
+
+        status("npm install vite + vue + express + sql.js … (real install — can take a while)");
+        log("$ npm install vite @vitejs/plugin-vue vue express sql.js", "info");
+        // @vitejs/plugin-vue compiles .vue SFCs and gives Vue HMR (state-preserving).
+        const inst = await fp.install(["vite@^7", "@vitejs/plugin-vue@^5", "vue@^3", "express", "sql.js"]);
+        if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
+        log("install done ✓", "stdout");
+
+        // ws: true also wires the WebSocket bridge — Vite's HMR rides it.
+        await bindRuntimeToServiceWorker(fp, { ws: true });
+
+        // Wait for BOTH servers to announce (mirrored from their workers into the
+        // main registry). The preview targets Vite (:5173); the API is on :3000.
+        const want = new Set([5173, 3000]);
+        const bothReady = new Promise((resolve) => {
+          fp.on("server-ready", (port) => {
+            if (want.delete(port)) log(`✓ server-ready on :${port}`, "stdout");
+            if (want.size === 0) resolve();
+          });
+        });
+
+        // The Vite worker needs absolute esbuild-wasm asset URLs (a worker realm
+        // has no import map). The API worker doesn't transform anything.
+        const origin = location.origin;
+        const viteEnv = {
+          FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
+          FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
+        };
+
+        status("spawning two workers: Vite (:5173) + Express/SQLite (:3000)…");
+        log("$ node dev-vite.js   (worker 1 — Vite dev server)", "info");
+        const vite = fp.spawn("node", ["/app/dev-vite.js"], { env: viteEnv });
+        vite.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        vite.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        log("$ node server.js     (worker 2 — Express + SQLite API)", "info");
+        const api = fp.spawn("node", ["/app/server.js"]);
+        api.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        api.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        // Surface progress if one server is slow; preview as soon as both are up.
+        const timeout = new Promise((_r, reject) => setTimeout(() => reject(new Error("timed out waiting for :" + [...want].join(", :"))), 120000));
+        await Promise.race([bothReady, timeout]);
+
+        status("✅ WORKING — Vite (:5173) + Express/SQLite (:3000), each on its own worker");
+        log("both servers up — previewing :5173", "info");
+        document.getElementById("preview").src = previewUrl(5173, "/");
+      } catch (e) {
+        status("ERROR: " + (e && e.message));
+        log("ERROR: " + (e && e.message), "stderr");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

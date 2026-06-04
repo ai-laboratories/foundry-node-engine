@@ -52,6 +52,7 @@ const EXAMPLES = [
   "express",
   "html+express+sqlite",
   "vite+react+express+sqlite",
+  "vite+vue+express+sqlite",
   "http-preview",
   "sse-stream",
   "ws-echo",

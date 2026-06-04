@@ -29,6 +29,7 @@ browser** for the widest support (SAB + WebGL + service worker).
 | [express](./express/) | `npm install express` → run a real Express server → live preview | browser¹ |
 | [html+express+sqlite](./html+express+sqlite/) | static HTML/CSS/JS form → Express API → **parameterized** SQLite (`sql.js`) writes/reads, persisted to `/project/projects.db` | browser¹ |
 | [vite+react+express+sqlite](./vite+react+express+sqlite/) | full-stack on **two worker threads**: Vite/React dev server (`:5173`) + Express/SQLite API (`:3000`), React fetches the API across the thread boundary | browser³ |
+| [vite+vue+express+sqlite](./vite+vue+express+sqlite/) | same two-worker full-stack split with **Vue** (`@vitejs/plugin-vue` SFCs + Vue HMR) instead of React | browser³ |
 | [http-preview](./http-preview/) | run an HTTP server in the runtime → live **iframe preview** via the service worker | browser |
 | [sse-stream](./sse-stream/) | **P14a** streaming HTTP — a Node SSE server streams events to the iframe's `EventSource` (no buffering) | browser |
 | [ws-echo](./ws-echo/) | **P14b** WebSocket bridge — iframe `new WebSocket()` → SW → in-engine `ws` server, echoed live | browser |
