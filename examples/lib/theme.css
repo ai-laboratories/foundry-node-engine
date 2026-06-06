@@ -243,7 +243,10 @@ body::before {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .ff-addr::before { content: "🔒"; font-size: 9px; opacity: 0.7; }
-.ff-browser iframe { width: 100%; height: 460px; border: 0; background: #fff; display: block; }
+/* Black by default so the iframe shows black (not a white flash) before the
+   preview's content has loaded. Every previewed page sets its own background, so
+   this only affects the blank pre-load state. `previewDark` is kept as an alias. */
+.ff-browser iframe { width: 100%; height: 460px; border: 0; background: #000; display: block; }
 .ff-browser.is-dark iframe { background: #000; }
 
 /* ── preview fullscreen toggle ───────────────────────────────────────── */
