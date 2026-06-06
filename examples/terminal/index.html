@@ -16,7 +16,7 @@
   <body>
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine } from "/dist/browser.js";
+      import { FoundryNodeEngine, createInlineWorker, collectStream } from "/dist/browser.js";
       import { mountShell } from "../lib/shell.js";
       import { Terminal } from "https://esm.sh/@xterm/xterm@5.5.0";
       import { FitAddon } from "https://esm.sh/@xterm/addon-fit@0.10.0";
@@ -25,24 +25,19 @@
         title: "Interactive Terminal",
         eyebrow: "Foundry Node Engine · shell",
         subtitle:
-          "A real POSIX-like shell running entirely in your browser tab, with a full coreutils-style " +
-          "command set (<code>ls grep sed find diff gzip tree stat du base64 seq nl tee</code> …) plus " +
-          "<code>node</code>, <code>npm</code> and <code>git</code>. Pipes <code>|</code>, redirects " +
-          "<code>&gt; &lt;</code>, globs <code>*</code> and <code>$VARS</code> all work. Type " +
-          "<code>help</code> to list everything.",
-        tags: ["xterm", "shell", "coreutils", "node · npm · git", "pipes | redirects"],
+          "A real POSIX-like shell running entirely in your browser tab — coreutils + " +
+          "<code>node · npm · git</code>, pipes, redirects and globs. This build also adds a custom " +
+          "<code>ping</code> command: ping any website over HTTP, <b>or</b> ping a real <b>Express server</b> " +
+          "that boots on its <b>own worker thread</b>, reached through the engine at an API endpoint. Type <code>help</code> or <code>ping --help</code>.",
+        tags: ["xterm", "shell", "ping", "spawn worker", "Express", "fp.request"],
         layout: "custom",
       });
 
       const panel = ui.contentEl;
-
-      // Header strip inside the panel
       const head = document.createElement("div");
       head.className = "ff-panel-head";
       head.innerHTML = `<span class="lbl">shell session</span><span style="font-size:10.5px;color:var(--teal);">xterm 5.5</span>`;
       panel.appendChild(head);
-
-      // Wrapper div xterm mounts into
       const wrap = document.createElement("div");
       wrap.id = "term-wrap";
       panel.appendChild(wrap);
@@ -52,24 +47,15 @@
         fontSize: 13,
         fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace',
         theme: {
-          background: "#020408",
-          foreground: "#e9eef7",
-          cursor: "#5eead4",
+          background: "#020408", foreground: "#e9eef7", cursor: "#5eead4",
           selectionBackground: "rgba(94,234,212,0.25)",
-          black: "#06070d",
-          brightBlack: "#93a0b8",
-          green: "#4ade80",
-          brightGreen: "#4ade80",
-          cyan: "#5eead4",
-          brightCyan: "#5eead4",
-          red: "#fb7185",
-          brightRed: "#fb7185",
-          blue: "#818cf8",
-          brightBlue: "#818cf8",
-          magenta: "#c084fc",
-          brightMagenta: "#c084fc",
-          yellow: "#fbbf24",
-          white: "#e9eef7",
+          black: "#06070d", brightBlack: "#93a0b8",
+          green: "#4ade80", brightGreen: "#4ade80",
+          cyan: "#5eead4", brightCyan: "#5eead4",
+          red: "#fb7185", brightRed: "#fb7185",
+          blue: "#818cf8", brightBlue: "#818cf8",
+          magenta: "#c084fc", brightMagenta: "#c084fc",
+          yellow: "#fbbf24", white: "#e9eef7",
         },
       });
       const fit = new FitAddon();
@@ -78,6 +64,10 @@
       fit.fit();
       addEventListener("resize", () => fit.fit());
 
+      // ANSI helpers + a tty writer (xterm needs CRLF for newlines).
+      const C = { dim: "\x1b[90m", teal: "\x1b[36m", grn: "\x1b[32m", red: "\x1b[31m", yel: "\x1b[33m", bold: "\x1b[1m", rst: "\x1b[0m" };
+      const tty = (s) => term.write(s.replace(/\n/g, "\r\n"));
+
       if (!self.crossOriginIsolated) {
         term.writeln("\x1b[33m⚠ not cross-origin isolated, run via `node examples/serve.js`\x1b[0m");
         ui.setStatus("not cross-origin isolated", "bad");
@@ -85,44 +75,138 @@
         ui.setStatus("booting runtime…");
       }
 
+      // A real Express server, run on its OWN worker thread (fp.spawn). The `ping`
+      // command reaches it through the engine: fp.request() → the main
+      // ServerRegistry, into which the ProcessManager mirrors the worker's server
+      // across the thread boundary. No service worker involved. Lives in /app so
+      // `require("express")` resolves against /app/node_modules (the install cwd).
+      const EXPRESS_PORT = 3000;
+      const EXPRESS_SERVER = `
+const express = require("express");
+const app = express();
+const started = Date.now();
+let hits = 0;
+app.use((req, res, next) => { hits++; next(); });
+app.get("/api/ping", (req, res) => res.json({ pong: true, seq: hits, uptime_ms: Date.now() - started }));
+app.get("/api/time", (req, res) => res.json({ now: new Date().toISOString(), uptime_ms: Date.now() - started }));
+app.get("/api/echo", (req, res) => res.json({ query: req.query, hits }));
+app.get("/", (req, res) => res.type("html").send("<h1>Express worker</h1><p>Try GET /api/ping</p>"));
+app.listen(${EXPRESS_PORT}, () => console.log("[express] worker listening on :${EXPRESS_PORT}"));
+`.trim();
+
+      // Boot WITH an engineWorkerFactory so fp.spawn() can launch the Express worker.
+      const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
       const fp = await FoundryNodeEngine.boot({
+        engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         files: {
-          "/app/readme.md": "# FlowFoundry, Demo Workspace\n\nThis filesystem is entirely in your browser tab.\nFiles written here live in a virtual in-memory FS backed by FoundryNodeEngine.\n",
+          "/app/package.json": '{ "name": "flowfoundry-workspace", "private": true }',
+          "/app/readme.md": "# FlowFoundry, Demo Workspace\n\nThis filesystem is entirely in your browser tab.\n",
           "/app/hello.js": "console.log('Hello from a real Node.js process, running in your browser!');",
           "/app/fib.js": `
 function fib(n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }
 for (let i = 0; i <= 10; i++) process.stdout.write('fib(' + i + ')=' + fib(i) + '  ');
 console.log();
           `.trim(),
-          "/app/info.js": `
-const os = require('os');
-console.log('platform :', os.platform());
-console.log('arch     :', os.arch());
-console.log('hostname :', os.hostname());
-console.log('uptime   :', os.uptime() + 's');
-          `.trim(),
-          "/app/v1.txt": "title: hello\nstatus: draft\nitems: 3\n",
-          "/app/v2.txt": "title: hello world\nstatus: published\nitems: 3\n",
+          "/app/server.js": EXPRESS_SERVER,
         },
       });
 
       const session = fp.createTerminal({ prompt: "\x1b[36mflowfoundry\x1b[0m \x1b[90m$\x1b[0m " });
 
-      // Welcome banner — showcase a few of the (many) commands before the prompt.
-      // Lines are kept short so they never overflow the terminal/iframe width.
-      const dim = "\x1b[90m", teal = "\x1b[36m", grn = "\x1b[32m", bold = "\x1b[1m", rst = "\x1b[0m";
-      const tip = (cmd, note) => term.writeln("  " + grn + cmd.padEnd(22) + rst + dim + note + rst);
-      term.writeln(teal + bold + "Foundry Node Engine" + rst + dim + " · shell" + rst);
-      term.writeln(dim + "coreutils + node + npm + git · type 'help'" + rst);
+      // ── the `ping` command (registered on THIS session's shell) ─────────
+      // Two modes, picked from the target:
+      //   • local  → an Express endpoint on the spawned worker, via fp.request()
+      //   • remote → any website over HTTP, via fetch({ mode: 'no-cors' })
+      let expressReady = false;
+      const ALIASES = ["express", "server", "worker", "local"];
+
+      function classify(target) {
+        const lower = target.toLowerCase();
+        if (ALIASES.includes(lower)) return { local: true, port: EXPRESS_PORT, path: "/api/ping", label: "express:" + EXPRESS_PORT };
+        const stripped = target.replace(/^https?:\/\//i, "");
+        const m = stripped.match(/^(localhost|127\.0\.0\.1|0\.0\.0\.0)?:(\d{2,5})(\/.*)?$/);
+        if (m) return { local: true, port: Number(m[2]), path: m[3] || "/api/ping", label: "localhost:" + m[2] };
+        const url = /^https?:\/\//i.test(target) ? target : "https://" + target;
+        let host = url;
+        try { host = new URL(url).host; } catch {}
+        return { local: false, url, label: host };
+      }
+
+      function parseArgs(args) {
+        let count = 4, target = null;
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === "-c") count = Math.max(1, Math.min(20, parseInt(args[++i], 10) || 4));
+          else if (args[i] === "--help" || args[i] === "-h") return { help: true };
+          else if (!target) target = args[i];
+        }
+        return { count, target };
+      }
+
+      const HELP =
+        C.bold + "ping" + C.rst + " — reach a host and time the round-trip\n" +
+        "  " + C.grn + "ping <website>" + C.rst + "                HTTP ping any site   e.g. " + C.dim + "ping example.com" + C.rst + "\n" +
+        "  " + C.grn + "ping express" + C.rst + "                  the spawned Express worker (alias for localhost:" + EXPRESS_PORT + ")\n" +
+        "  " + C.grn + "ping localhost:" + EXPRESS_PORT + "/api/time" + C.rst + "    a specific endpoint on the worker\n" +
+        "  " + C.dim + "-c N" + C.rst + "  number of requests (default 4)\n";
+
+      async function pingOnce(t, seq) {
+        const start = performance.now();
+        if (t.local) {
+          const res = await fp.request(t.port, { path: t.path });
+          const bytes = await collectStream(res.body);
+          const ms = performance.now() - start;
+          const ok = res.status >= 200 && res.status < 400;
+          return { ms, ok, line: `${bytes.length} bytes from ${t.label}${t.path}: seq=${seq} status=${res.status} time=${ms.toFixed(1)} ms` };
+        }
+        // remote: no-cors gives an opaque response (can't read status), but the
+        // request still completes — enough to measure reachability + latency.
+        await fetch(t.url, { mode: "no-cors", cache: "no-store" });
+        const ms = performance.now() - start;
+        return { ms, ok: true, line: `reply from ${t.label}: seq=${seq} time=${ms.toFixed(1)} ms` };
+      }
+
+      session.registerCommand("ping", async (args) => {
+        const opts = parseArgs(args);
+        if (opts.help) { tty(HELP); return { stdout: "", stderr: "", exitCode: 0 }; }
+        if (!opts.target) { tty(C.red + "ping: usage: ping <host|localhost:PORT|express> [-c N]" + C.rst + "\n"); return { stdout: "", stderr: "", exitCode: 2 }; }
+        const t = classify(opts.target);
+        if (t.local && !expressReady) {
+          tty(C.yel + "ping: the Express worker isn't up yet (still installing/spawning) — try again in a moment." + C.rst + "\n");
+          return { stdout: "", stderr: "", exitCode: 1 };
+        }
+        tty(C.dim + `PING ${t.label} — ${t.local ? "Express worker via fp.request()" : "HTTP via fetch()"}` + C.rst + "\n");
+        const times = [];
+        for (let i = 1; i <= opts.count; i++) {
+          try {
+            const r = await pingOnce(t, i);
+            if (r.ok) times.push(r.ms);
+            tty((r.ok ? C.grn : C.yel) + r.line + C.rst + "\n");
+          } catch (e) {
+            tty(C.red + `request to ${t.label} failed: seq=${i} (${(e && e.message) || e})` + C.rst + "\n");
+          }
+          if (i < opts.count) await new Promise((r) => setTimeout(r, 600));
+        }
+        tty("\n" + C.bold + `--- ${t.label} ping statistics ---` + C.rst + "\n");
+        if (times.length) {
+          const min = Math.min(...times), max = Math.max(...times), avg = times.reduce((a, b) => a + b, 0) / times.length;
+          tty(`${opts.count} requests, ${C.grn}${times.length} ok${C.rst}, ${opts.count - times.length} failed\n`);
+          tty(`rtt min/avg/max = ${min.toFixed(1)}/${avg.toFixed(1)}/${max.toFixed(1)} ms\n`);
+        } else {
+          tty(C.red + `${opts.count} requests, 0 ok — host unreachable` + C.rst + "\n");
+        }
+        return { stdout: "", stderr: "", exitCode: times.length ? 0 : 1 };
+      });
+
+      // ── welcome banner ──────────────────────────────────────────────────
+      const tip = (cmd, note) => term.writeln("  " + C.grn + cmd.padEnd(30) + C.rst + C.dim + note + C.rst);
+      term.writeln(C.teal + C.bold + "Foundry Node Engine" + C.rst + C.dim + " · shell + ping + a spawned Express worker" + C.rst);
+      term.writeln(C.dim + "coreutils + node + npm + git · type 'help'" + C.rst);
       term.writeln("");
-      tip("help", "all commands");
+      tip("ping example.com", "HTTP ping any website");
+      tip("ping express", "ping the spawned Express worker");
+      tip("ping localhost:3000/api/time -c 6", "a specific endpoint, 6×");
+      tip("ping --help", "ping options");
       tip("tree .", "workspace as a tree");
-      tip("diff v1.txt v2.txt", "unified diff");
-      tip("seq 1 5 | tac", "generate, then reverse");
-      tip("cat readme.md | wc -l", "pipe into a line count");
-      tip("gzip readme.md", "compress (then gunzip)");
-      tip("echo hi | base64", "encode (-d to decode)");
-      tip("git init", "real git (add, commit, log)");
       tip("node fib.js", "run a Node script");
       term.writeln("");
 
@@ -130,8 +214,30 @@ console.log('uptime   :', os.uptime() + 's');
       term.onData((data) => session.write(data));
       session.onExit(() => term.writeln("\r\n\x1b[36m[session ended]\x1b[0m"));
       term.focus();
+      ui.setStatus("shell ready · installing Express for the worker…", "good");
 
-      ui.setStatus("shell ready, type commands below", "good");
+      // ── background: install Express, spawn the worker, mark it pingable ──
+      (async () => {
+        try {
+          fp.on("server-ready", (port) => { if (port === EXPRESS_PORT) expressReady = true; });
+          const inst = await fp.install(["express"]);
+          if (inst.exitCode !== 0) throw new Error("npm install express failed");
+          tty(C.dim + "\n[engine] express installed — spawning the server on its own worker…" + C.rst + "\n");
+          const proc = fp.spawn("node", ["/app/server.js"]);
+          proc.on("error", (t) => tty(C.red + "[express] " + String(t).replace(/\n$/, "") + C.rst + "\n"));
+          // Wait for the listen() to mirror into the main registry.
+          for (let i = 0; i < 200 && !expressReady; i++) await new Promise((r) => setTimeout(r, 50));
+          if (expressReady) {
+            tty(C.teal + `[express] worker up on :${EXPRESS_PORT} — try ` + C.grn + "ping express" + C.teal + " ✓" + C.rst + "\n");
+            ui.setStatus("shell ready · Express worker on :" + EXPRESS_PORT + " ✓", "good");
+          } else {
+            tty(C.yel + "[express] worker didn't report ready in time (you can still ping websites)" + C.rst + "\n");
+          }
+        } catch (e) {
+          tty(C.red + "[engine] " + ((e && e.message) || e) + " — website pings still work" + C.rst + "\n");
+          ui.setStatus("shell ready · Express worker unavailable (website ping still works)", "good");
+        }
+      })();
     </script>
   </body>
 </html>

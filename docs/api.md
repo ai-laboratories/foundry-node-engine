@@ -387,6 +387,20 @@ term.onData((chunk) => xterm.write(chunk));   // engine → xterm
 xterm.onData((d) => term.write(d));           // keystrokes → engine
 ```
 
+Add your own commands to a session — they compose with the built-ins (pipes,
+redirects, `$(...)`), and the handler may be **async** (e.g. it can `await` a
+`fetch` or `fp.request`):
+
+```ts
+// a `ping` that hits a website over HTTP, or a server running in the engine
+term.registerCommand("ping", async (argv) => {
+  const t0 = performance.now();
+  const res = await fp.request(3000, { path: "/api/ping" }); // → a spawned worker's server
+  const ms = (performance.now() - t0).toFixed(1);
+  return { stdout: `pong from :3000 — ${res.status} in ${ms} ms\n`, stderr: "", exitCode: 0 };
+});
+```
+
 One-shot runs go through the shell directly:
 
 ```ts

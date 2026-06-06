@@ -16,6 +16,7 @@
  */
 
 import type { Shell } from "../shell/shell";
+import type { CommandHandler } from "../shell/shell-types";
 
 export interface TerminalOptions {
   /** Prompt string drawn before each input line (default `"$ "`). */
@@ -58,6 +59,20 @@ export class TerminalSession {
   /** Fires when the user runs `exit` (the UI closes the tab). */
   onExit(cb: () => void): void {
     this.exitCb = cb;
+  }
+
+  /** Register a custom command on this session's shell. It composes with the
+   *  built-ins (pipes `|`, redirects `> <`, `$(...)`) exactly like a native
+   *  command. The handler receives `(argv, ctx)` and returns
+   *  `{ stdout, stderr, exitCode }` — or a Promise of one, so async commands
+   *  (e.g. a network `ping` that awaits `fetch`) are fully supported. */
+  registerCommand(name: string, handler: CommandHandler): void {
+    this.shell.registerCommand(name, handler);
+  }
+
+  /** Register several custom commands at once (see `registerCommand`). */
+  registerCommands(handlers: Record<string, CommandHandler>): void {
+    this.shell.registerCommands(handlers);
   }
 
   private emit(s: string): void {

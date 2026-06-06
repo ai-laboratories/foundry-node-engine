@@ -129,4 +129,36 @@ describe("TerminalSession", () => {
     expect(output()).toContain("ok\r\n");
     expect(vol.existsSync("/app")).toBe(true); // the abandoned command never ran
   });
+
+  it("registerCommand adds a (sync) command the session can run", async () => {
+    const { term, output } = session();
+    term.registerCommand("greet", (args) => ({ stdout: `hi ${args[0]}\n`, stderr: "", exitCode: 0 }));
+    await typeLine(term, "greet world");
+    expect(output()).toContain("hi world\r\n");
+  });
+
+  it("registerCommand supports an ASYNC handler (e.g. a network ping) + pipes", async () => {
+    const { term, output } = session();
+    // async handler: resolves after a tick, like a real fetch/fp.request would.
+    term.registerCommand("ping", async (args) => {
+      await new Promise((r) => setTimeout(r, 0));
+      return { stdout: `pong ${args[0]} 12ms\n`, stderr: "", exitCode: 0 };
+    });
+    term.write("ping host | wc -l\r"); // composes with a built-in via a pipe
+    // Poll: an async stage + pipe needs several ticks to settle.
+    for (let i = 0; i < 50 && !output().includes("1\r\n"); i++) await new Promise((r) => setTimeout(r, 1));
+    expect(output()).toContain("1\r\n"); // one line of output piped into wc -l
+  });
+
+  it("registerCommands registers several at once", async () => {
+    const { term, output } = session();
+    term.registerCommands({
+      a: () => ({ stdout: "A\n", stderr: "", exitCode: 0 }),
+      b: () => ({ stdout: "B\n", stderr: "", exitCode: 0 }),
+    });
+    await typeLine(term, "a");
+    await typeLine(term, "b");
+    expect(output()).toContain("A\r\n");
+    expect(output()).toContain("B\r\n");
+  });
 });

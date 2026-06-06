@@ -57,7 +57,7 @@ const GALLERY = [
     group: "Core runtime",
     items: [
       { slug: "basic", icon: "📦", title: "Basic", desc: "Boot the runtime, write files into the virtual FS, and run a Node script.", tags: ["VFS", "require()", "stdout"] },
-      { slug: "terminal", icon: "⌨️", title: "Terminal", desc: "A real interactive shell (xterm): coreutils + node + npm + git, pipes, redirects and globs, in-tab.", tags: ["xterm", "shell", "coreutils", "git"] },
+      { slug: "terminal", icon: "⌨️", title: "Terminal", desc: "A real interactive shell (xterm): coreutils + node + npm + git, pipes and redirects — plus a custom `ping` that hits any website or a spawned Express worker.", tags: ["xterm", "shell", "ping", "spawn worker", "Express"] },
       { slug: "custom-commands", icon: "🛠️", title: "Custom commands", desc: "Register your own CLI commands the in-tab shell can execute.", tags: ["shell", "CLI"] },
       { slug: "npm-install", icon: "📥", title: "npm install", desc: "Install real packages from the npm registry into the in-browser FS.", tags: ["npm", "registry"] },
       { slug: "git", icon: "🔱", title: "git, in the tab", desc: "A clean-room git running on the in-browser VFS: init, add, commit, diff and log, no backend.", tags: ["git", "VFS", "version control"] },
