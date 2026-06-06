@@ -10,6 +10,7 @@
 
 import { type CommandHandler, type ShellContext, ok, fail } from "../shell-types";
 import { parseArgs } from "./arg-parse";
+import { bytesToBase64, base64ToBytes } from "../../helpers/byte-encoding";
 
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 
@@ -228,7 +229,38 @@ const tac: CommandHandler = (args, ctx) => {
   return { stdout: lines(text).reverse().map((l) => l + "\n").join(""), stderr: errors.join(""), exitCode: errors.length ? 1 : 0 };
 };
 
+// nl — number lines (like `cat -n`), reading files or stdin.
+const nl: CommandHandler = (args, ctx) => {
+  const { positionals } = parseArgs(args);
+  const { text, errors } = gather(positionals, ctx);
+  let n = 0;
+  const out = lines(text).map((l) => `${String(++n).padStart(6)}\t${l}`).join("\n");
+  return { stdout: out + (out ? "\n" : ""), stderr: errors.map((f) => `nl: ${f}: No such file or directory\n`).join(""), exitCode: errors.length ? 1 : 0 };
+};
+
+// base64 — encode (default) or decode (`-d`) a file or stdin. Encoding wraps at
+// 76 columns like coreutils; decoding tolerates whitespace.
+const base64Cmd: CommandHandler = (args, ctx) => {
+  const { flags, positionals } = parseArgs(args);
+  const decode = flags.has("d");
+  let inputBytes: Uint8Array;
+  if (positionals.length) {
+    const abs = ctx.resolve(positionals[0]);
+    if (!ctx.vol.existsSync(abs) || ctx.vol.statSync(abs).isDirectory()) return fail(`base64: ${positionals[0]}: No such file or directory\n`, 1);
+    inputBytes = ctx.vol.readFileSync(abs);
+  } else {
+    inputBytes = new TextEncoder().encode(ctx.stdin);
+  }
+  try {
+    if (decode) return ok(dec(base64ToBytes(dec(inputBytes).replace(/\s+/g, ""))));
+    const b64 = bytesToBase64(inputBytes).replace(/(.{76})/g, "$1\n");
+    return ok(b64.endsWith("\n") ? b64 : b64 + "\n");
+  } catch (e) {
+    return fail(`base64: invalid input: ${(e as Error).message}\n`, 1);
+  }
+};
+
 /** The text-processing command table. */
 export const TEXT: Record<string, CommandHandler> = {
-  grep, head, tail, wc, sort, uniq, tr, cut, sed, rev, tac,
+  grep, head, tail, wc, sort, uniq, tr, cut, sed, rev, tac, nl, base64: base64Cmd,
 };

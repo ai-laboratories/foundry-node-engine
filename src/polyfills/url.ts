@@ -97,9 +97,21 @@ export function fileURLToPath(url: string | URL): string {
   return decodeURIComponent(u.pathname);
 }
 
-/** Convert a filesystem path to a `file://` URL. */
+/** Convert a filesystem path to a `file://` URL.
+ *
+ * Builds the URL by assigning `.pathname` on an empty-host `file:///` base
+ * rather than concatenating `"file://" + path`. Concatenation reparses the
+ * first path segment as the URL authority, so any path containing a `:` —
+ * e.g. the `virtual:nuxt:…` / Rollup virtual ids that exsolve feeds in as the
+ * resolution base during a Nuxt SSR build — gets read as `host:port`, and a
+ * non-numeric "port" makes V8/ada (Chrome, Node) throw `Invalid URL`. (Gecko
+ * is laxer about file-URL ports, which is why this only broke in Chrome.)
+ * Assigning `.pathname` keeps the host empty and matches Node's `pathToFileURL`
+ * byte-for-byte for real paths. */
 export function pathToFileURL(path: string): URL {
-  return new URL("file://" + encodeURI(path).replace(/#/g, "%23"));
+  const u = new URL("file:///");
+  u.pathname = encodeURI(String(path).replace(/\\/g, "/")).replace(/[?#]/g, (c) => (c === "?" ? "%3F" : "%23"));
+  return u;
 }
 
 export function domainToASCII(domain: string): string {

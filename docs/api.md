@@ -30,10 +30,12 @@ building blocks exported from the package root.
    - [Terminal](#terminal)
    - [Lifecycle](#lifecycle)
 4. [Events](#4-events)
-5. [Running a framework dev server (worker-spawn, P14c)](#5-running-a-framework-dev-server-worker-spawn-p14c)
-6. [Cross-origin isolation](#cross-origin-isolation)
-7. [Host integrations](#7-host-integrations)
-8. [Lower-level exports](#8-lower-level-exports)
+5. [Running a framework dev server + production builds (P14c)](#5-running-a-framework-dev-server-worker-spawn-p14c)
+6. [Shell, git & native addons](#6-shell-git--native-addons)
+7. [Node built-in modules](#7-node-built-in-modules)
+8. [Cross-origin isolation](#cross-origin-isolation)
+9. [Host integrations](#9-host-integrations)
+10. [Lower-level exports](#10-lower-level-exports)
 
 ---
 
@@ -235,7 +237,7 @@ fp.on("preview-message", (d) => console.log("preview:", d));
 
 A Vite + React/Vue dev server must run on **its own thread** (not in-process —
 the optimizer + server would contend with the page and churn "504 Outdated
-Optimize Dep"). The pattern, mirroring NodePod's `pod.spawn('npm',['run','dev'])`:
+Optimize Dep"):
 
 ```ts
 const fp = await FoundryNodeEngine.boot({
@@ -308,6 +310,133 @@ fetch("/__fp__/p/3000/api/projects")
 Runnable: `examples/html+express+sqlite` (single server) and
 `examples/vite+react+express+sqlite` (two workers + cross-thread fetch).
 
+### Production builds
+
+Production builds run the same way — spawn the build, then serve its output. A
+`vite build` (Rollup via `@rollup/browser`) or a full Nuxt build (Nitro + Vite)
+runs in a worker and writes the bundle to the VFS; serve the result with a tiny
+static server (or the framework's own):
+
+```ts
+fp.fs.writeFileSync("/app/build.cjs",
+  `require('vite').build({ root: '/app' }).then(() => console.log('BUILD_DONE'))`);
+const proc = fp.spawn("node", ["/app/build.cjs"], { env: esbuildEnv });
+proc.on("output", (t) => { if (t.includes("BUILD_DONE")) fp.run("/app/serve-dist.js"); });
+```
+
+Runnable: `examples/vite-build` (Vite 7 production build) and `examples/nuxt`
+(Nuxt 4 — Nitro + Vite — built and served on-device).
+
+---
+
+## 6. Shell, git & native addons
+
+### Shell & terminals
+
+Every runtime carries a real **shell** — a bash-ish parser/interpreter (pipes,
+redirects, globs, env-vars, subshells) with a broad command set: file ops
+(`ls cat cp mv rm mkdir ln chmod stat du truncate cmp tee tree …`), text + data
+(`grep sed head tail wc sort uniq cut tr nl rev tac diff base64 gzip gunzip seq`),
+search (`find which basename dirname`), system (`clear date whoami hostname help`),
+plus `node`, the package managers and **git**. `fp.createTerminal()` returns an
+xterm-bindable session over it:
+
+```ts
+const term = fp.createTerminal({ prompt: "$ " });
+term.onData((chunk) => xterm.write(chunk));   // engine → xterm
+xterm.onData((d) => term.write(d));           // keystrokes → engine
+```
+
+One-shot runs go through the shell directly:
+
+```ts
+const { stdout, exitCode } = await fp.getEngine().getShell().exec("ls -la && node -v");
+```
+
+> **Full command reference:** every command with a one-line description is in
+> **[commands.md](./commands.md)** — or run `help` in any terminal.
+
+### git
+
+The engine ships a **clean-room git** (object store, packfiles, the smart-HTTP
+protocol, porcelain), so it runs on the VFS like the real thing —
+`init` · `add` · `commit` · `status` · `log` · `diff` · `branch` · `checkout` ·
+`tag` · `reset` · `merge` · `rev-parse` · `cat-file` · `hash-object`, plus
+`clone` / `fetch` / `push` over HTTP:
+
+```ts
+const sh = fp.getEngine().getShell();
+await sh.exec("git init && git add -A && git commit -m 'init'");
+await sh.exec("git log --oneline");
+```
+
+Or use the programmatic API exported from the package root:
+
+```ts
+import { GitRepo } from "foundry-node-engine";
+const repo = new GitRepo(fp.vol, "/app");
+await repo.init();
+// …stage + commit + walk history via the object store…
+```
+
+> `clone` / `fetch` / `push` talk to a real git server over HTTP, so the remote
+> must be reachable from the browser — route hosts that don't send permissive
+> CORS headers through the engine's proxy (`allowedFetchDomains`).
+
+### Native / WASM addons (napi-rs, WASI)
+
+The engine runs **napi-rs native addons compiled to `wasm32-wasi`** through an
+emnapi + wasi-threads host. The installer auto-resolves a package's native binary
+to its `*-wasm32-wasi` optional dependency (skipping the platform `.node` builds
+it can't load). Addons that use worker threads need a `workerThreadFactory` at
+boot:
+
+```ts
+const fp = await FoundryNodeEngine.boot({
+  workerThreadFactory: () => createInlineWorker(engineWorkerSrc),
+});
+await fp.install(["@node-rs/argon2-wasm32-wasi"]);     // a real Rust → WASM addon
+fp.run("/app/hash.js");  // require('@node-rs/argon2-wasm32-wasi').hashSync('pw')
+```
+
+Raw WASI modules can be hosted directly via `createWasi` / `createNapiHost`
+(root exports). The build toolchain — esbuild (TS/JSX), Rollup (`@rollup/browser`,
+`rollupParseAst`) and Lightning CSS — is wired so packages that expect them
+(Vite, PostCSS, Tailwind, Sass) resolve to the in-engine versions.
+
+---
+
+## 7. Node built-in modules
+
+`require('node:fs')` / `import 'http'` (bare or `node:` form) resolve to in-engine
+implementations. The **core modules are real**, VFS- and registry-backed:
+
+`assert` · `async_hooks` · `buffer` · `child_process` · `console` · `constants` ·
+`crypto` · `events` · `fs` (+ `fs/promises`) · `http` · `https` · `module` ·
+`net` · `os` · `path` · `perf_hooks` · `process` · `punycode` · `querystring` ·
+`readline` (+ `/promises`) · `repl` · `stream` · `string_decoder` · `timers`
+(+ `/promises`) · `tty` · `url` · `util` · `vm` · `wasi` · `worker_threads` ·
+`zlib`
+
+…plus third-party essentials many tools assume: `ws`, `chokidar`, `fsevents`,
+`readdirp`, `rollup` (`@rollup/browser`), `lightningcss`.
+
+Less-common or environment-specific modules — `dns`, `dgram`, `tls`, `http2`,
+`cluster`, `inspector`, `domain`, `diagnostics_channel`, `v8`, `node:test`,
+`node:sqlite`, … — are registered as **stubs** so `require`/`import` resolves
+without throwing, but are not full implementations. Register or override any
+module yourself:
+
+```ts
+import { registerCoreModule, coreModuleNames } from "foundry-node-engine";
+registerCoreModule("dns", myDnsShim);
+coreModuleNames();   // every module name the engine resolves
+```
+
+> For SQLite, install **`sql.js`** (WASM) — `fp.install(["sql.js"])`, see the
+> `sqlite-wasm` and `*+express+sqlite` examples — rather than `node:sqlite`,
+> which is a stub.
+
 ---
 
 ## Cross-origin isolation
@@ -328,7 +457,7 @@ missing. Helpers exported for wiring this: `ISOLATION_HEADERS`,
 
 ---
 
-## 7. Host integrations
+## 9. Host integrations
 
 Exported from the package root to mount the runtime in a host app:
 
@@ -343,7 +472,7 @@ Exported from the package root to mount the runtime in a host app:
 
 ---
 
-## 8. Lower-level exports
+## 10. Lower-level exports
 
 Every subsystem's public surface is re-exported from the package root for
 advanced use (all stable, all reachable in tests):

@@ -133,8 +133,21 @@ export function createFs(vol: MemoryVolume, getCwd: () => string) {
     writeFileSync: (p: PathArg, data: string | Uint8Array): void => vol.writeFileSync(resolve(p), data),
     appendFileSync: (p: PathArg, data: string | Uint8Array): void => vol.appendFileSync(resolve(p), data),
     unlinkSync: (p: PathArg): void => vol.unlinkSync(resolve(p)),
-    statSync: (p: PathArg): FileStat => vol.statSync(resolve(p)),
-    lstatSync: (p: PathArg): FileStat => vol.lstatSync(resolve(p)),
+    // `{ throwIfNoEntry: false }` makes a missing path return `undefined` instead
+    // of throwing ENOENT (Node ≥15.3) — modern tools (c12/Nuxt, Vite) probe files
+    // this way instead of try/catch, so ignoring the option crashed their boot.
+    statSync: (p: PathArg, opts?: { throwIfNoEntry?: boolean }): FileStat | undefined => {
+      if (opts && opts.throwIfNoEntry === false) {
+        try { return vol.statSync(resolve(p)); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return undefined; throw e; }
+      }
+      return vol.statSync(resolve(p));
+    },
+    lstatSync: (p: PathArg, opts?: { throwIfNoEntry?: boolean }): FileStat | undefined => {
+      if (opts && opts.throwIfNoEntry === false) {
+        try { return vol.lstatSync(resolve(p)); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return undefined; throw e; }
+      }
+      return vol.lstatSync(resolve(p));
+    },
     readdirSync: readdirImpl,
     mkdirSync: (p: PathArg, opts?: { recursive?: boolean }): void => vol.mkdirSync(resolve(p), opts),
     rmdirSync: (p: PathArg): void => vol.rmdirSync(resolve(p)),
@@ -234,7 +247,28 @@ export function createFs(vol: MemoryVolume, getCwd: () => string) {
   };
 
   // ---- promises surface --------------------------------------------------
+  // A `fs.promises` FileHandle (returned by `promises.open`) — wraps an fd from
+  // the sync table over async methods. mlly/pkg-types (used by Nuxt/Vite) do
+  // `await fsp.open(p)` then `.stat()`/`.close()` to probe a path's type; tools
+  // also read/write through handles.
+  class FileHandle {
+    constructor(readonly fd: number) {}
+    stat = () => Promise.resolve().then(() => sync.fstatSync(this.fd));
+    close = () => Promise.resolve().then(() => sync.closeSync(this.fd));
+    truncate = (len?: number) => Promise.resolve().then(() => sync.ftruncateSync(this.fd, len));
+    chmod = (mode: number) => Promise.resolve().then(() => vol.chmodSync(file(this.fd).path, mode));
+    read = (buffer: Uint8Array, offset: number, length: number, position: number | null) =>
+      Promise.resolve().then(() => ({ bytesRead: sync.readSync(this.fd, buffer, offset, length, position), buffer }));
+    write = (buffer: Uint8Array | string, offset?: number, length?: number) =>
+      Promise.resolve().then(() => ({ bytesWritten: sync.writeSync(this.fd, buffer, offset, length), buffer }));
+    readFile = (opts?: FsOptions | string) => Promise.resolve().then(() => readFileImpl(file(this.fd).path, opts));
+    writeFile = (data: string | Uint8Array) => Promise.resolve().then(() => vol.writeFileSync(file(this.fd).path, data));
+    [Symbol.asyncDispose] = () => this.close();
+  }
+
   const promises = {
+    open: (p: PathArg, flags: string | number = "r") =>
+      Promise.resolve().then(() => new FileHandle(openSync(p, typeof flags === "string" ? flags : "r"))),
     readFile: (p: PathArg, opts?: FsOptions | string) => Promise.resolve().then(() => readFileImpl(p, opts)),
     writeFile: (p: PathArg, data: string | Uint8Array) => Promise.resolve().then(() => vol.writeFileSync(resolve(p), data)),
     appendFile: (p: PathArg, data: string | Uint8Array) => Promise.resolve().then(() => vol.appendFileSync(resolve(p), data)),

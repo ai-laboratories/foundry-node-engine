@@ -91,4 +91,42 @@ describe("TerminalSession", () => {
     await typeLine(term, "exit");
     expect(exited).toBe(true);
   });
+
+  it("← moves the cursor so typing inserts mid-line", async () => {
+    const { term, output } = session();
+    term.write("echo abd"); // want "abcd"
+    term.write("\x1b[D"); // ← cursor before 'd'
+    term.write("c"); // insert → "echo abcd"
+    await typeLine(term, "");
+    expect(output()).toContain("abcd\r\n");
+  });
+
+  it("Delete (forward) removes the character at the cursor", async () => {
+    const { term, output } = session();
+    term.write("echo hzi"); // stray 'z'
+    term.write("\x1b[D"); // ← before 'i'
+    term.write("\x1b[D"); // ← before 'z'
+    term.write("\x1b[3~"); // Delete → removes 'z' → "echo hi"
+    await typeLine(term, "");
+    expect(output()).toContain("hi\r\n");
+  });
+
+  it("Home then End reposition the cursor (Ctrl-A / Ctrl-E)", async () => {
+    const { term, output } = session();
+    term.write("echo hi");
+    term.write("\x01"); // Ctrl-A → start of line
+    term.write("\x05"); // Ctrl-E → end of line
+    term.write("!"); // appends at the end → "echo hi!"
+    await typeLine(term, "");
+    expect(output()).toContain("hi!\r\n"); // proves End put the cursor back at the end
+  });
+
+  it("Ctrl-U kills the line before it runs", async () => {
+    const { term, output } = session();
+    term.write("rm -rf /"); // dangerous typo
+    term.write("\x15"); // Ctrl-U → clears the line
+    await typeLine(term, "echo ok");
+    expect(output()).toContain("ok\r\n");
+    expect(vol.existsSync("/app")).toBe(true); // the abandoned command never ran
+  });
 });

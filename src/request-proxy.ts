@@ -327,6 +327,19 @@ export class RequestProxy {
       return isolatePreview(errorResponse(502, `FoundryNodeEngine preview: ${(e as Error).message}`));
     }
     const headers = { ...res.headers };
+    // Strip framing guards so the preview iframe can display the page. Apps (Nuxt
+    // ships secure defaults) send `X-Frame-Options: DENY` and/or a CSP
+    // `frame-ancestors` directive; both hard-block embedding, so the iframe shows
+    // "Firefox can't open this page" / an X-Frame-Options error instead of the app.
+    for (const k of Object.keys(headers)) {
+      const lk = k.toLowerCase();
+      if (lk === "x-frame-options") delete headers[k];
+      else if (lk === "content-security-policy" || lk === "content-security-policy-report-only") {
+        const stripped = headers[k].replace(/frame-ancestors[^;]*;?/gi, "").replace(/;\s*;/g, ";").trim().replace(/^;|;$/g, "");
+        if (stripped) headers[k] = stripped;
+        else delete headers[k];
+      }
+    }
     const ct = headers["content-type"] ?? headers["Content-Type"] ?? "";
     let body: ReadableStream<Uint8Array>;
     if (/text\/html/i.test(ct)) {

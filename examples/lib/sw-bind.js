@@ -1,4 +1,4 @@
-// Bind the runtime's request proxy to the preview service worker — the one
+// Bind the runtime's request proxy to the preview service worker, the one
 // piece of page↔SW wiring every preview example needs.
 //
 // Why a helper (and why the re-arming): the SW updates/restarts independently of
@@ -20,7 +20,7 @@ export async function bindRuntimeToServiceWorker(fp, { ws = false } = {}) {
   await navigator.serviceWorker.ready;
   const bind = () => {
     const sw = navigator.serviceWorker.controller;
-    if (!sw) return; // not controlled yet — controllerchange will fire and rebind
+    if (!sw) return; // not controlled yet, controllerchange will fire and rebind
     const channel = new MessageChannel();
     const post = (msg) => channel.port1.postMessage(msg);
     channel.port1.onmessage = (e) => {

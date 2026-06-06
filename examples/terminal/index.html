@@ -3,49 +3,135 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — terminal</title>
     <link rel="stylesheet" href="https://esm.sh/@xterm/xterm@5.5.0/css/xterm.css" />
     <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
-      #term { background: #000; border: 1px solid #283; border-radius: 8px; padding: 10px; height: 420px; }
+      /* Make xterm fill the ff-panel content area cleanly */
+      #ff-content { padding: 0; overflow: hidden; min-height: 460px; display: flex; flex-direction: column; }
+      #ff-content .xterm { flex: 1; }
+      #ff-content .xterm-viewport { border-radius: 0 0 var(--radius) var(--radius); }
+      .xterm-screen canvas { border-radius: 0 0 var(--radius) var(--radius); }
+      #term-wrap { flex: 1; padding: 12px; background: transparent; }
     </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — terminal</h1>
-    <p>A real shell over the runtime, bound to xterm.js. Try: <code>ls</code>, <code>cat readme.md</code>, <code>echo hi | wc -c</code>, <code>node -e "console.log(2**10)"</code>.</p>
-    <div id="term"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { Terminal } from "https://esm.sh/@xterm/xterm@5.5.0";
       import { FitAddon } from "https://esm.sh/@xterm/addon-fit@0.10.0";
 
-      const term = new Terminal({ cursorBlink: true, fontSize: 13, theme: { background: "#000000" } });
+      const ui = mountShell({
+        title: "Interactive Terminal",
+        eyebrow: "Foundry Node Engine · shell",
+        subtitle:
+          "A real POSIX-like shell running entirely in your browser tab, with a full coreutils-style " +
+          "command set (<code>ls grep sed find diff gzip tree stat du base64 seq nl tee</code> …) plus " +
+          "<code>node</code>, <code>npm</code> and <code>git</code>. Pipes <code>|</code>, redirects " +
+          "<code>&gt; &lt;</code>, globs <code>*</code> and <code>$VARS</code> all work. Type " +
+          "<code>help</code> to list everything.",
+        tags: ["xterm", "shell", "coreutils", "node · npm · git", "pipes | redirects"],
+        layout: "custom",
+      });
+
+      const panel = ui.contentEl;
+
+      // Header strip inside the panel
+      const head = document.createElement("div");
+      head.className = "ff-panel-head";
+      head.innerHTML = `<span class="lbl">shell session</span><span style="font-size:10.5px;color:var(--teal);">xterm 5.5</span>`;
+      panel.appendChild(head);
+
+      // Wrapper div xterm mounts into
+      const wrap = document.createElement("div");
+      wrap.id = "term-wrap";
+      panel.appendChild(wrap);
+
+      const term = new Terminal({
+        cursorBlink: true,
+        fontSize: 13,
+        fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace',
+        theme: {
+          background: "#020408",
+          foreground: "#e9eef7",
+          cursor: "#5eead4",
+          selectionBackground: "rgba(94,234,212,0.25)",
+          black: "#06070d",
+          brightBlack: "#93a0b8",
+          green: "#4ade80",
+          brightGreen: "#4ade80",
+          cyan: "#5eead4",
+          brightCyan: "#5eead4",
+          red: "#fb7185",
+          brightRed: "#fb7185",
+          blue: "#818cf8",
+          brightBlue: "#818cf8",
+          magenta: "#c084fc",
+          brightMagenta: "#c084fc",
+          yellow: "#fbbf24",
+          white: "#e9eef7",
+        },
+      });
       const fit = new FitAddon();
       term.loadAddon(fit);
-      term.open(document.getElementById("term"));
+      term.open(wrap);
       fit.fit();
       addEventListener("resize", () => fit.fit());
 
-      if (!self.crossOriginIsolated) term.writeln("\x1b[31m⚠ not cross-origin isolated — run via `node examples/serve.js`\x1b[0m");
+      if (!self.crossOriginIsolated) {
+        term.writeln("\x1b[33m⚠ not cross-origin isolated, run via `node examples/serve.js`\x1b[0m");
+        ui.setStatus("not cross-origin isolated", "bad");
+      } else {
+        ui.setStatus("booting runtime…");
+      }
 
       const fp = await FoundryNodeEngine.boot({
         files: {
-          "/app/readme.md": "# Demo workspace\nThis filesystem is entirely in your browser tab.\n",
-          "/app/hello.js": "console.log('hello from a real node process');",
+          "/app/readme.md": "# FlowFoundry, Demo Workspace\n\nThis filesystem is entirely in your browser tab.\nFiles written here live in a virtual in-memory FS backed by FoundryNodeEngine.\n",
+          "/app/hello.js": "console.log('Hello from a real Node.js process, running in your browser!');",
+          "/app/fib.js": `
+function fib(n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }
+for (let i = 0; i <= 10; i++) process.stdout.write('fib(' + i + ')=' + fib(i) + '  ');
+console.log();
+          `.trim(),
+          "/app/info.js": `
+const os = require('os');
+console.log('platform :', os.platform());
+console.log('arch     :', os.arch());
+console.log('hostname :', os.hostname());
+console.log('uptime   :', os.uptime() + 's');
+          `.trim(),
+          "/app/v1.txt": "title: hello\nstatus: draft\nitems: 3\n",
+          "/app/v2.txt": "title: hello world\nstatus: published\nitems: 3\n",
         },
       });
 
-      // createTerminal() returns a headless session; bind it to xterm.
-      const session = fp.createTerminal({ prompt: "demo $ " });
-      session.onData((data) => term.write(data));   // runtime → screen
-      term.onData((data) => session.write(data));    // keystrokes → runtime
+      const session = fp.createTerminal({ prompt: "\x1b[36mflowfoundry\x1b[0m \x1b[90m$\x1b[0m " });
+
+      // Welcome banner — showcase a few of the (many) commands before the prompt.
+      // Lines are kept short so they never overflow the terminal/iframe width.
+      const dim = "\x1b[90m", teal = "\x1b[36m", grn = "\x1b[32m", bold = "\x1b[1m", rst = "\x1b[0m";
+      const tip = (cmd, note) => term.writeln("  " + grn + cmd.padEnd(22) + rst + dim + note + rst);
+      term.writeln(teal + bold + "Foundry Node Engine" + rst + dim + " · shell" + rst);
+      term.writeln(dim + "coreutils + node + npm + git · type 'help'" + rst);
+      term.writeln("");
+      tip("help", "all commands");
+      tip("tree .", "workspace as a tree");
+      tip("diff v1.txt v2.txt", "unified diff");
+      tip("seq 1 5 | tac", "generate, then reverse");
+      tip("cat readme.md | wc -l", "pipe into a line count");
+      tip("gzip readme.md", "compress (then gunzip)");
+      tip("echo hi | base64", "encode (-d to decode)");
+      tip("git init", "real git (add, commit, log)");
+      tip("node fib.js", "run a Node script");
+      term.writeln("");
+
+      session.onData((data) => term.write(data));
+      term.onData((data) => session.write(data));
       session.onExit(() => term.writeln("\r\n\x1b[36m[session ended]\x1b[0m"));
       term.focus();
+
+      ui.setStatus("shell ready, type commands below", "good");
     </script>
   </body>
 </html>

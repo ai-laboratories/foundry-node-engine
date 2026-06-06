@@ -73,34 +73,49 @@ export const unzip = asAsync(unzipSync);
 export const brotliCompress = asAsync(brotliCompressSync);
 export const brotliDecompress = asAsync(brotliDecompressSync);
 
-// ---- Transform streams --------------------------------------------------
-// Buffer all input, transform on flush (correct for in-memory use; chunked
-// streaming compression isn't needed at our scale).
-function codecStream(syncFn: (d: Input) => Buffer): Transform {
-  const parts: Uint8Array[] = [];
-  return new Transform({
-    transform(chunk, _enc, callback) {
-      parts.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : (chunk as Uint8Array));
-      callback();
-    },
-    flush(callback) {
-      try {
-        callback(null, syncFn(Buffer.concat(parts)));
-      } catch (e) {
-        callback(e as Error);
-      }
-    },
-  });
+// ---- Transform stream CLASSES -------------------------------------------
+// Node exposes zlib codecs as Transform subclasses (`zlib.DeflateRaw`, `Gzip`,
+// …), and packages subclass them — e.g. crc32-stream does
+// `class DeflateCRC32Stream extends zlib.DeflateRaw` and calls `super._transform`.
+// So these must be real classes with `_transform`/`_flush` PROTOTYPE methods (not
+// just option callbacks), so an override + `super` call dispatches correctly.
+// Buffer all input, codec on flush (in-memory; chunked streaming isn't needed at
+// our scale). `_transform`/`_flush` carry their own `__`-prefixed state per-class.
+class ZlibStream extends Transform {
+  private __parts: Uint8Array[] = [];
+  private __codec: (d: Input) => Buffer;
+  constructor(codec: (d: Input) => Buffer, opts?: object) {
+    super(opts as never);
+    this.__codec = codec;
+  }
+  _transform(chunk: unknown, _enc: unknown, cb: (e?: Error | null, data?: unknown) => void): void {
+    this.__parts.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : (chunk as Uint8Array));
+    cb();
+  }
+  _flush(cb: (e?: Error | null, data?: unknown) => void): void {
+    try { cb(null, this.__codec(Buffer.concat(this.__parts))); }
+    catch (e) { cb(e as Error); }
+  }
 }
-export const createGzip = (): Transform => codecStream(gzipSync);
-export const createGunzip = (): Transform => codecStream(gunzipSync);
-export const createDeflate = (): Transform => codecStream(deflateSync);
-export const createInflate = (): Transform => codecStream(inflateSync);
-export const createDeflateRaw = (): Transform => codecStream(deflateRawSync);
-export const createInflateRaw = (): Transform => codecStream(inflateRawSync);
-export const createUnzip = (): Transform => codecStream(unzipSync);
-export const createBrotliCompress = (): Transform => codecStream(brotliCompressSync);
-export const createBrotliDecompress = (): Transform => codecStream(brotliDecompressSync);
+export class Gzip extends ZlibStream { constructor(opts?: object) { super(gzipSync, opts); } }
+export class Gunzip extends ZlibStream { constructor(opts?: object) { super(gunzipSync, opts); } }
+export class Deflate extends ZlibStream { constructor(opts?: object) { super(deflateSync, opts); } }
+export class Inflate extends ZlibStream { constructor(opts?: object) { super(inflateSync, opts); } }
+export class DeflateRaw extends ZlibStream { constructor(opts?: object) { super(deflateRawSync, opts); } }
+export class InflateRaw extends ZlibStream { constructor(opts?: object) { super(inflateRawSync, opts); } }
+export class Unzip extends ZlibStream { constructor(opts?: object) { super(unzipSync, opts); } }
+export class BrotliCompress extends ZlibStream { constructor(opts?: object) { super(brotliCompressSync, opts); } }
+export class BrotliDecompress extends ZlibStream { constructor(opts?: object) { super(brotliDecompressSync, opts); } }
+
+export const createGzip = (opts?: object): Transform => new Gzip(opts);
+export const createGunzip = (opts?: object): Transform => new Gunzip(opts);
+export const createDeflate = (opts?: object): Transform => new Deflate(opts);
+export const createInflate = (opts?: object): Transform => new Inflate(opts);
+export const createDeflateRaw = (opts?: object): Transform => new DeflateRaw(opts);
+export const createInflateRaw = (opts?: object): Transform => new InflateRaw(opts);
+export const createUnzip = (opts?: object): Transform => new Unzip(opts);
+export const createBrotliCompress = (opts?: object): Transform => new BrotliCompress(opts);
+export const createBrotliDecompress = (opts?: object): Transform => new BrotliDecompress(opts);
 
 export const constants = {
   Z_NO_FLUSH: 0, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4,
@@ -114,5 +129,6 @@ export default {
   gzip, gunzip, deflate, inflate, deflateRaw, inflateRaw, unzip, brotliCompress, brotliDecompress,
   createGzip, createGunzip, createDeflate, createInflate, createDeflateRaw, createInflateRaw, createUnzip,
   createBrotliCompress, createBrotliDecompress,
+  Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, BrotliCompress, BrotliDecompress,
   constants,
 };

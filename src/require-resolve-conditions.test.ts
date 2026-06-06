@@ -61,12 +61,16 @@ describe("require.resolve — real path + require condition", () => {
     expect(version).toBe("9.9.9"); // read the real installed package's version
   });
 
-  it("require() of the dual package still uses the import/browser condition (loadable build)", () => {
+  it("require() of the dual package uses the `require` condition (Node semantics)", () => {
     const vol = volWithDualPkg();
     vol.writeFileSync("/app/run.js", `module.exports = require('dual');`);
     const mod = new ScriptEngine(vol, { cwd: "/app" }).runFile("/app/run.js") as { kind: string };
-    // Default condition is import/browser — the rule that keeps a native package
-    // resolving to its WASM build rather than an unloadable `.node` under require.
-    expect(mod.kind).toBe("esm");
+    // A CJS require() matches the `require` export condition — so a consumer that
+    // does `const fn = require('pkg/plugin')` gets the package's CJS build (whose
+    // module.exports IS the value), not the ESM build ({ default: … }). This is
+    // what real Node does and what @colordx/postcss-minify-gradients depends on.
+    // (A `require` build that points at an unloadable `.node` binding still falls
+    // back to the loadable import/wasm build — covered in require-condition.test.)
+    expect(mod.kind).toBe("cjs");
   });
 });

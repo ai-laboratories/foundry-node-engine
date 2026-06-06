@@ -1,31 +1,322 @@
-// Real SCSS: @use a partial, variables, nesting, a mixin, arithmetic.
+// Real SCSS: @use a partial, variables, nesting, mixins, arithmetic.
+// Demonstrates dart-sass features running fully in-browser via FoundryNodeEngine.
 @use './vars';
 
-@mixin pill($pad) {
-  display: inline-block;
-  padding: $pad ($pad * 2);
+// ── mixins ────────────────────────────────────────────────────────────────────
+
+@mixin pill($v-pad, $h-pad: $v-pad * 2) {
+  display: inline-flex;
+  align-items: center;
+  padding: $v-pad $h-pad;
   border-radius: 999px;
 }
 
-body { background: vars.$bg; font-family: ui-monospace, monospace; color: #dfe; padding: 28px; }
-
-.card {
-  background: #121722;
-  border: 1px solid #243;
+@mixin card($extra-shadow: false) {
+  background: vars.$panel;
+  border: 1px solid vars.$stroke;
   border-radius: vars.$radius;
-  padding: 22px;
-  max-width: 560px;
-
-  h2 { color: vars.$brand; font-size: 17px; }
-  .muted { color: #8aa; font-size: 13px; margin: 8px 0 16px; }
-  code { color: vars.$brand; }
-
-  .btn {
-    @include pill(8px);
-    background: vars.$brand;
-    color: vars.$bg;
-    border: 0;
-    font: inherit;
-    cursor: pointer;
+  @if $extra-shadow {
+    box-shadow: 0 24px 60px -28px rgba(0, 0, 0, 0.85);
   }
+}
+
+@mixin grad-text($from: vars.$teal, $mid: vars.$indigo, $to: vars.$violet) {
+  background: linear-gradient(115deg, $from, $mid 55%, $to);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@mixin accent-border-top {
+  position: relative;
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(115deg, vars.$teal, vars.$indigo 55%, vars.$violet);
+    border-radius: vars.$radius vars.$radius 0 0;
+  }
+}
+
+// ── reset ─────────────────────────────────────────────────────────────────────
+
+*, *::before, *::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+// ── base ──────────────────────────────────────────────────────────────────────
+
+html { scroll-behavior: smooth; }
+
+body {
+  font-family: vars.$sans;
+  color: vars.$ink;
+  background:
+    radial-gradient(900px 500px at 10% -5%, rgba(94, 234, 212, 0.1), transparent 60%),
+    radial-gradient(800px 600px at 90% 5%,  rgba(129, 140, 248, 0.13), transparent 58%),
+    linear-gradient(180deg, vars.$bg-1, vars.$bg-0);
+  min-height: 100vh;
+  padding: 0 0 64px;
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.55;
+  letter-spacing: 0.1px;
+}
+
+// ── brand bar ─────────────────────────────────────────────────────────────────
+
+.brand-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 24px;
+  background: vars.$panel;
+  border-bottom: 1px solid vars.$stroke;
+  backdrop-filter: blur(14px);
+
+  .wordmark {
+    font-weight: 700;
+    font-size: 14px;
+    @include grad-text;
+  }
+
+  .diams {
+    @include pill(3px, 9px);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    border: 1px solid vars.$stroke-strong;
+    background: linear-gradient(115deg, rgba(94, 234, 212, 0.18), rgba(192, 132, 252, 0.18));
+    color: vars.$ink;
+  }
+
+  .spacer { flex: 1; }
+
+  .meta {
+    font-size: 10.5px;
+    color: vars.$dim;
+  }
+}
+
+// ── page layout ───────────────────────────────────────────────────────────────
+
+.wrap {
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 36px 22px 0;
+}
+
+// ── hero / eyebrow ────────────────────────────────────────────────────────────
+
+.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: vars.$dim;
+  margin-bottom: 12px;
+
+  &::before {
+    content: "";
+    width: 22px;
+    height: 1px;
+    background: linear-gradient(115deg, vars.$teal, vars.$indigo 55%, vars.$violet);
+    display: inline-block;
+  }
+}
+
+h1 {
+  font-size: clamp(26px, 5vw, 40px);
+  font-weight: 800;
+  line-height: 1.06;
+  letter-spacing: -0.5px;
+  margin-bottom: 14px;
+  background: linear-gradient(180deg, #fff, #b9c4dc);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+
+  .grad { @include grad-text; }
+}
+
+.subtitle {
+  font-size: 14px;
+  color: vars.$dim;
+  max-width: 62ch;
+  line-height: 1.65;
+  margin-bottom: 32px;
+
+  code {
+    font-family: vars.$mono;
+    font-size: 12px;
+    color: vars.$teal;
+    background: rgba(94, 234, 212, 0.1);
+    padding: 1px 6px;
+    border-radius: 6px;
+  }
+}
+
+// ── feature cards ─────────────────────────────────────────────────────────────
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.feature-card {
+  @include card($extra-shadow: true);
+  @include accent-border-top;
+  padding: 20px 18px;
+  overflow: hidden;
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+
+  &:hover {
+    transform: translateY(-2px);
+    border-color: rgba(129, 140, 248, 0.55);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .icon {
+    font-size: 24px;
+    line-height: 1;
+    margin-bottom: 10px;
+  }
+
+  h3 {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: vars.$ink;
+    margin-bottom: 5px;
+  }
+
+  p {
+    font-size: 12px;
+    color: vars.$dim;
+    line-height: 1.55;
+  }
+}
+
+// ── source showcase card ──────────────────────────────────────────────────────
+
+.source-card {
+  @include card($extra-shadow: true);
+  margin-bottom: 20px;
+  overflow: hidden;
+
+  .source-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    border-bottom: 1px solid vars.$stroke;
+    font-size: 11px;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    color: vars.$dim;
+  }
+
+  pre {
+    font-family: vars.$mono;
+    font-size: 12px;
+    line-height: 1.7;
+    padding: 16px;
+    color: vars.$ink;
+    overflow-x: auto;
+    background: rgba(2, 4, 10, 0.45);
+
+    .kw  { color: vars.$violet; }
+    .fn  { color: vars.$indigo; }
+    .str { color: vars.$teal; }
+    .cm  { color: vars.$faint; }
+  }
+}
+
+// ── badge row ─────────────────────────────────────────────────────────────────
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-bottom: 32px;
+}
+
+.badge {
+  @include pill(5px, 12px);
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid vars.$stroke;
+  background: vars.$panel;
+  color: vars.$dim;
+  gap: 6px;
+
+  &::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: linear-gradient(115deg, vars.$teal, vars.$indigo 55%, vars.$violet);
+    flex: none;
+  }
+}
+
+// ── demo button ───────────────────────────────────────────────────────────────
+
+.btn {
+  @include pill(10px, 22px);
+  gap: 7px;
+  font-family: vars.$sans;
+  font-size: 13px;
+  font-weight: 700;
+  border: 0;
+  background: linear-gradient(115deg, vars.$teal, vars.$indigo 55%, vars.$violet);
+  color: #07101a;
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.12s ease;
+
+  &:hover {
+    filter: brightness(1.1);
+    transform: translateY(-1px);
+  }
+
+  &:active { transform: translateY(0); }
+
+  &.outline {
+    background: vars.$panel;
+    border: 1px solid vars.$stroke-strong;
+    color: vars.$ink;
+
+    &:hover {
+      filter: none;
+      border-color: rgba(129, 140, 248, 0.6);
+      background: rgba(129, 140, 248, 0.12);
+    }
+  }
+}
+
+// ── "built by" footer-note ────────────────────────────────────────────────────
+
+.built-note {
+  margin-top: 28px;
+  padding-top: 18px;
+  border-top: 1px solid vars.$stroke;
+  font-size: 12px;
+  color: vars.$faint;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+// ── responsive tweaks ─────────────────────────────────────────────────────────
+
+@media (max-width: 500px) {
+  .brand-bar .meta { display: none; }
+  .feature-grid { grid-template-columns: 1fr; }
 }

@@ -3,35 +3,31 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — basic</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 18px; }
-      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 320px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
-      .stdout { color: #a8e6a3; } .stderr { color: #e68a8a; } .info { color: #7cf; } .dim { color: #567; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — basic</h1>
-    <p>Boot the runtime, write files into the virtual FS, and run a Node script. Open DevTools for full logs.</p>
-    <div id="out"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
 
-      const el = document.getElementById("out");
-      const log = (t, cls = "stdout") => {
-        const s = document.createElement("span");
-        s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight;
-      };
+      const ui = mountShell({
+        title: "Basic runtime",
+        subtitle:
+          "Boot the runtime, write files into the virtual FS, <code>require()</code> across modules, import JSON, and run a Node script, stdout & stderr stream straight to the console below.",
+        tags: ["VFS", "require()", "JSON import", "fs.writeFileSync", "stdout / stderr"],
+        layout: "console",
+      });
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — SAB unavailable. Run via `node examples/serve.js`.", "stderr");
+        if (!self.crossOriginIsolated) {
+          ui.setStatus("⚠ not cross-origin isolated, run via `node examples/serve.js`", "bad");
+          log("⚠ not cross-origin isolated, SharedArrayBuffer unavailable. Run via `node examples/serve.js`.", "stderr");
+        } else {
+          ui.setStatus("booting runtime…");
+        }
 
-        log("booting…", "info");
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({
           files: {
             "/app/lib/math.js": `module.exports.add = (a, b) => a + b;`,
@@ -48,10 +44,10 @@
           },
         });
         log("booted ✓", "info");
+        ui.setStatus("running `node main.js` …");
 
-        // Stream the runtime's stdout/stderr to the page.
-        fp.on("output", (t) => log(t.replace(/\n$/, ""), "stdout"));
-        fp.on("error", (t) => log(t.replace(/\n$/, ""), "stderr"));
+        fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
         log("$ node main.js", "dim");
         fp.run("/app/main.js");
@@ -61,8 +57,11 @@
 
         log("\nfiles in /app:", "info");
         log(fp.fs.readdirSync("/app").join("  "), "dim");
+
+        ui.setStatus("done ✓, ran real Node.js in your browser tab", "good");
       } catch (e) {
         log("ERROR: " + (e && e.message), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
     </script>

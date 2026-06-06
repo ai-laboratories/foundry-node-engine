@@ -3,35 +3,46 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — WebSocket echo</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 14px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; }
-      iframe { width: 100%; height: 440px; border: 1px solid #283; border-radius: 8px; background: #0a0d14; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — WebSocket bridge (P14b)</h1>
-    <p>An in-engine <code>ws</code> echo server (<code>app/server.js</code>, on :3001) runs in this tab. The previewed iframe's <code>new WebSocket('ws://localhost:3001')</code> is intercepted by the injected shim and tunnelled through the service worker to that server — each <code>ping</code> comes back as an <code>echo</code>. Proof a previewed app's WebSockets reach an in-browser server with no real socket.</p>
-    <div id="status">starting…</div>
-    <iframe id="preview" title="preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
-      const status = (t) => (document.getElementById("status").textContent = t);
+
+      const ui = mountShell({
+        title: "WebSocket Echo",
+        eyebrow: "Foundry Node Engine · WebSocket bridge",
+        subtitle:
+          "An in-engine <code>ws</code> echo server runs in this tab. The iframe's " +
+          "<code>new WebSocket('ws://localhost:3001')</code> is intercepted by the injected shim and " +
+          "tunnelled through the service worker to that server (P14b), each ping comes back as an echo, " +
+          "with no real socket anywhere.",
+        tags: ["WebSocket", "bridge", "P14b", "echo"],
+        layout: "preview",
+        previewHeight: 500,
+        addr: "http://localhost:3000/ · ws://localhost:3001 · in-tab preview",
+        note: "Requires Cross-Origin Isolation, run via <b>node examples/serve.js</b>.",
+      });
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
         if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
 
+        ui.setStatus("loading app files…");
+        log("loading app files from ./app/…", "info");
+
         const files = await loadFiles("./app/", { "/app/server.js": "server.js", "/app/client.js": "client.js" });
+
+        ui.setStatus("booting FoundryNodeEngine…");
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
+
+        ui.setStatus("binding service worker (HTTP + WS)…");
+        log("binding service worker proxy, HTTP + WebSocket bridge…", "info");
 
         // ONE MessagePort to the SW carries BOTH transports: HTTP requests (the
         // proxy bridge, P12/P14a) and WebSocket frames (the ws bridge, P14b) —
@@ -40,10 +51,14 @@
         await bindRuntimeToServiceWorker(fp, { ws: true });
 
         fp.run("/app/server.js");
-        status("http :3000 + ws :3001 live — echoes should tick once per second below");
-        document.getElementById("preview").src = previewUrl(3000, "/");
+        const pUrl = previewUrl(3000, "/");
+        ui.setStatus("✅ HTTP :3000 + WS :3001 live, echoes ticking once per second", "good");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        log("✓ servers running, http :3000 serves the page · ws :3001 echoes frames", "stdout");
       } catch (e) {
-        status("ERROR: " + (e && e.message));
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
     </script>

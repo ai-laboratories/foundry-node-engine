@@ -81,4 +81,17 @@ describe("module", () => {
     expect(mod.builtinModules).toContain("path");
     expect(mod.builtinModules).toContain("crypto");
   });
+  it("Module._nodeModulePaths walks up to root, skipping node_modules segments (jiti/c12)", () => {
+    expect((mod.Module as { _nodeModulePaths(p: string): string[] })._nodeModulePaths("/app/sub")).toEqual([
+      "/app/sub/node_modules",
+      "/app/node_modules",
+      "/node_modules",
+    ]);
+    expect((mod.Module as { _nodeModulePaths(p: string): string[] })._nodeModulePaths("/app/node_modules/jiti")).toEqual([
+      "/app/node_modules/jiti/node_modules",
+      "/app/node_modules",
+      "/node_modules",
+    ]);
+    expect((mod.Module as { _nodeModulePaths(p: string): string[] })._nodeModulePaths("/")).toEqual(["/node_modules"]);
+  });
 });

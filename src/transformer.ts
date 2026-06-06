@@ -161,18 +161,28 @@ export async function transform(code: string, opts: TransformOptions = {}): Prom
 // serveSyncChannel's protocol inline (a blob/eval worker can't import our TS
 // modules) — cross-checked against sync-channel.ts's constants.
 function transformWorkerSource(): string {
+  // The nested transform worker is a Blob *module* worker (browser) or an eval
+  // worker (Node). A Blob worker has NO import map, so a bare `esbuild-wasm`
+  // specifier can't resolve there — when the engine runs in a browser worker the
+  // host has already pointed us at same-origin asset URLs (configureBrowserTransform,
+  // fed from the spawn env), so thread them into the worker source: import the
+  // esbuild module from its absolute URL and initialize with an explicit `wasmURL`.
+  // In Node both stay null → bare `require`/`import` + self-loaded wasm (unchanged).
+  const moduleSpecifier = browserModuleUrl ? JSON.stringify(browserModuleUrl) : '"esbuild-wasm"';
+  const initArg = browserWasmUrl ? `{ worker: false, wasmURL: ${JSON.stringify(browserWasmUrl)} }` : "{ worker: false }";
   return (
     WORKER_BOOTSTRAP +
     `
 const esbuild = (typeof self === "undefined") ? require("esbuild-wasm") : null;
 const dec = new TextDecoder(); const enc = new TextEncoder();
-const REQ=0,RES=1,LEN=2,STATUS=3;
+const REQ=0,RES=1,LEN=2,STATUS=3,HASH=4,ECHO=5;
+const fnv1a = (b) => { let h = 0x811c9dc5; for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 0x01000193); } return h | 0; };
 __onInit(async (handle) => {
   const ctrl = new Int32Array(handle.control);
   const view = () => new Uint8Array(handle.data);
   const grow = (n) => { const d = handle.data; if (n > d.byteLength) d.grow(Math.min(d.maxByteLength, Math.max(n, d.byteLength*2))); };
-  const eb = esbuild || (await import("esbuild-wasm"));
-  await eb.initialize({ worker: false });
+  const eb = esbuild || (await import(${moduleSpecifier}));
+  await eb.initialize(${initArg});
   __post("ready");
   let lastReq = 0;
   for (;;) {
@@ -183,7 +193,7 @@ __onInit(async (handle) => {
     try { const r = await eb.transform(req.code, req.opts); out = enc.encode(r.code); }
     catch (e) { out = enc.encode(e && e.message ? e.message : String(e)); status = 1; }
     grow(out.length); view().set(out);
-    Atomics.store(ctrl, LEN, out.length); Atomics.store(ctrl, STATUS, status);
+    Atomics.store(ctrl, LEN, out.length); Atomics.store(ctrl, HASH, fnv1a(out)); Atomics.store(ctrl, STATUS, status); Atomics.store(ctrl, ECHO, lastReq);
     Atomics.add(ctrl, RES, 1); Atomics.notify(ctrl, RES);
   }
 });

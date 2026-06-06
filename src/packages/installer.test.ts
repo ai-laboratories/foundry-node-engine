@@ -15,15 +15,15 @@ const enc = (s: string) => new TextEncoder().encode(s);
 const REG = "https://registry.test";
 
 // Define a registry from { "name@version": { deps, index } } specs.
-function defineRegistry(specs: Record<string, { deps?: Record<string, string>; index: string }>): typeof fetch {
+function defineRegistry(specs: Record<string, { deps?: Record<string, string>; optionalDeps?: Record<string, string>; index: string }>): typeof fetch {
   // Group versions per name + build packuments and tarball bytes.
-  const byName: Record<string, Record<string, { deps?: Record<string, string> }>> = {};
+  const byName: Record<string, Record<string, { deps?: Record<string, string>; optionalDeps?: Record<string, string> }>> = {};
   const tarballs: Record<string, Uint8Array> = {};
   for (const [key, spec] of Object.entries(specs)) {
     const at = key.lastIndexOf("@");
     const name = key.slice(0, at);
     const version = key.slice(at + 1);
-    (byName[name] ??= {})[version] = { deps: spec.deps };
+    (byName[name] ??= {})[version] = { deps: spec.deps, optionalDeps: spec.optionalDeps };
     const tarballUrl = `${REG}/${name}/-/${name.replace("/", "-")}-${version}.tgz`;
     tarballs[tarballUrl] = packTarball([
       { path: "package/package.json", bytes: enc(JSON.stringify({ name, version, main: "index.js", dependencies: spec.deps ?? {} })) },
@@ -39,13 +39,15 @@ function defineRegistry(specs: Record<string, { deps?: Record<string, string>; i
       versions: Object.fromEntries(
         Object.entries(versions).map(([v, info]) => [
           v,
-          { name, version: v, dependencies: info.deps ?? {}, dist: { tarball: `${REG}/${name}/-/${name.replace("/", "-")}-${v}.tgz` } },
+          { name, version: v, dependencies: info.deps ?? {}, optionalDependencies: info.optionalDeps ?? {}, dist: { tarball: `${REG}/${name}/-/${name.replace("/", "-")}-${v}.tgz` } },
         ]),
       ),
     };
   }
   return (async (url: string | URL) => {
-    const key = String(url);
+    // The client URL-encodes a scoped name's slash (`@s/p` → `@s%2Fp`); our
+    // registry keys on the plain path, so decode it back before lookup.
+    const key = String(url).replace(/%2[Ff]/g, "/");
     if (key in tarballs) return new Response(tarballs[key] as BodyInit, { status: 200 });
     if (key in packuments) return new Response(JSON.stringify(packuments[key]), { status: 200 });
     return new Response("not found", { status: 404 });
@@ -85,6 +87,39 @@ describe("install() — transitive resolution + hoist + conflict-nesting", () =>
     vol.writeFileSync("/app/main.js", "module.exports = { a: require('alpha'), b: require('beta') };");
     expect(engine.runFile("/app/main.js")).toEqual({ a: "shared1-alpha", b: "shared2-beta" });
     expect(logs.some((l) => l.startsWith("added "))).toBe(true);
+  });
+
+  it("installs the wasm32-wasi optional binding but skips native platform builds", async () => {
+    // Native-addon packages (oxc-parser, @node-rs/*) publish per-platform builds
+    // as optionalDependencies. The engine runs only the wasm32-wasi one.
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/app", { recursive: true });
+    vol.writeFileSync("/app/package.json", JSON.stringify({ name: "myapp", version: "1.0.0", dependencies: { addon: "^1.0.0" } }));
+
+    const fetchImpl = defineRegistry({
+      "addon@1.0.0": {
+        optionalDeps: {
+          "@addon/binding-wasm32-wasi": "^1.0.0",
+          "@addon/binding-linux-x64-gnu": "^1.0.0",
+          "@addon/binding-darwin-arm64": "^1.0.0",
+        },
+        index: "module.exports = require('@addon/binding-wasm32-wasi');",
+      },
+      "@addon/binding-wasm32-wasi@1.0.0": { index: "module.exports = 'wasm-binding';" },
+      // (the native builds exist in the registry but must NOT be fetched/installed)
+      "@addon/binding-linux-x64-gnu@1.0.0": { index: "module.exports = 'NATIVE-should-not-load';" },
+      "@addon/binding-darwin-arm64@1.0.0": { index: "module.exports = 'NATIVE-should-not-load';" },
+    });
+
+    const installer = new PackageInstaller({ registry: REG, fetchImpl });
+    await installer.install({ cwd: "/app", packages: [], dev: false, global: false, ctx: ctxFor(vol), onLog: () => {} });
+
+    expect(vol.existsSync("/app/node_modules/@addon/binding-wasm32-wasi")).toBe(true);
+    expect(vol.existsSync("/app/node_modules/@addon/binding-linux-x64-gnu")).toBe(false);
+    expect(vol.existsSync("/app/node_modules/@addon/binding-darwin-arm64")).toBe(false);
+    const engine = new ScriptEngine(vol, { cwd: "/app" });
+    vol.writeFileSync("/app/main.js", "module.exports = require('addon');");
+    expect(engine.runFile("/app/main.js")).toBe("wasm-binding");
   });
 
   it("resolves npm-alias deps (`npm:realpkg@range`) into the alias directory", async () => {

@@ -14,6 +14,7 @@
 import { EventEmitter } from "./events";
 import { Buffer } from "./buffer";
 import type { ServerRegistry } from "./net/server-registry";
+import { normalizeListenArgs } from "./net/server-registry";
 
 export function createNet(registry: ServerRegistry) {
   /** A bidirectional in-memory connection endpoint. Its `peer` is the other
@@ -64,13 +65,16 @@ export function createNet(registry: ServerRegistry) {
       if (connectionListener) this.on("connection", connectionListener as (...a: unknown[]) => void);
     }
     listen(port: number, ...rest: unknown[]): this {
-      const cb = rest.find((a) => typeof a === "function") as (() => void) | undefined;
-      this.port = port;
+      const { port: p, cb } = normalizeListenArgs(port, rest);
+      this.port = p;
       // The registry hands us the server-side socket when a client connects.
-      registry.listenSocket(port, { acceptConnection: (sock) => this.emit("connection", sock) });
+      registry.listenSocket(p, { acceptConnection: (sock) => this.emit("connection", sock) });
       this.listening = true; // registry onListen hook handles keep-alive
-      this.emit("listening");
-      cb?.();
+      // 'listening' + callback fire asynchronously (next tick), as in Node.
+      queueMicrotask(() => {
+        this.emit("listening");
+        cb?.();
+      });
       return this;
     }
     address(): { port: number; address: string; family: string } | null {

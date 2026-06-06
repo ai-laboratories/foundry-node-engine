@@ -17,6 +17,7 @@ import { Readable } from "./stream";
 import { Buffer } from "./buffer";
 import { emptyStream } from "../helpers/web-stream";
 import type { ServerRegistry, VirtualRequest, VirtualResponse } from "./net/server-registry";
+import { normalizeListenArgs } from "./net/server-registry";
 
 const enc = new TextEncoder();
 
@@ -30,6 +31,23 @@ export const METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTION
 
 const LOCALHOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1", ""]);
 
+// A stand-in for the TCP socket Node attaches to every http req/res. The browser
+// has no socket, but frameworks (h3/Nitro, especially in error paths) read its
+// address + internal flags (`_isIdle`, `destroyed`, `writable`) and call its
+// no-op control methods. An EventEmitter so `socket.on(...)` works.
+function makeFakeSocket(): EventEmitter & Record<string, unknown> {
+  const s = new EventEmitter() as EventEmitter & Record<string, unknown>;
+  return Object.assign(s, {
+    remoteAddress: "127.0.0.1", remotePort: 0, remoteFamily: "IPv4",
+    localAddress: "127.0.0.1", localPort: 0,
+    encrypted: false, destroyed: false, writable: true, readable: true, connecting: false, pending: false,
+    _isIdle: false, // Node-internal flag some handlers read; absence → "_isIdle of undefined"
+    setKeepAlive: () => s, setNoDelay: () => s, setTimeout: () => s,
+    ref: () => s, unref: () => s, destroy: () => ((s.destroyed = true), s),
+    address: () => ({ port: 0, address: "127.0.0.1", family: "IPv4" }),
+  });
+}
+
 export function createHttp(registry: ServerRegistry) {
   /** A server-side request (what a handler reads) or client-side response
    *  (what `http.request`'s callback receives). Extends Readable so `on('data')`
@@ -41,6 +59,12 @@ export function createHttp(registry: ServerRegistry) {
     statusMessage = "";
     httpVersion = "1.1";
     headers: Record<string, string> = {};
+    // Node req/res always carry the underlying socket; frameworks read it (remote
+    // address, `encrypted`, and internal flags like `_isIdle` in error paths). The
+    // browser has no socket, so expose a faithful stub — its absence surfaces as
+    // "can't access property '_isIdle' of undefined" deep in a handler.
+    socket: unknown = makeFakeSocket();
+    connection = this.socket;
   }
 
   /** The response a server handler writes (`res.writeHead`/`write`/`end`).
@@ -57,6 +81,8 @@ export function createHttp(registry: ServerRegistry) {
     headersSent = false;
     finished = false;
     headers: Record<string, string> = {};
+    socket: unknown = makeFakeSocket(); // see IncomingMessage.socket
+    connection = this.socket;
     // The streaming body + its controller (captured synchronously in the
     // ReadableStream `start` callback). write() enqueues, end() closes.
     // Underscore-prefixed pseudo-private (Node's own convention, e.g. `_header`):
@@ -142,12 +168,18 @@ export function createHttp(registry: ServerRegistry) {
       });
     }
     listen(port: number, ...rest: unknown[]): this {
-      const cb = rest.find((a) => typeof a === "function") as (() => void) | undefined;
-      this.port = port;
-      registry.listenHttp(port, this); // the registry's onListen hook refs the process (keep-alive)
+      const { port: p, cb } = normalizeListenArgs(port, rest);
+      this.port = p;
+      registry.listenHttp(p, this); // the registry's onListen hook refs the process (keep-alive)
       this.listening = true;
-      this.emit("listening");
-      cb?.();
+      // Node emits 'listening' + invokes the callback ASYNCHRONOUSLY (next tick),
+      // never synchronously inside listen(). Code that does `server.listen(opts, cb)`
+      // then `const listener = …` below relies on this — a sync callback hits the
+      // `const` in its TDZ ("can't access 'listener' before initialization").
+      queueMicrotask(() => {
+        this.emit("listening");
+        cb?.();
+      });
       return this;
     }
     address(): { port: number; address: string; family: string } | null {

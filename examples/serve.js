@@ -16,6 +16,7 @@ import { join, extname, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { buildServiceWorker } from "../dist/index.js";
+import { BRAND, BRAND_TEXT } from "./lib/brand.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url)); // project root
 const port = Number(process.env.PORT) || 4400;
@@ -41,41 +42,110 @@ const TYPES = {
   ".json": "application/json",
   ".wasm": "application/wasm",
   ".map": "application/json",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
 };
 
-// A tiny landing page listing the examples.
-const EXAMPLES = [
-  "basic",
-  "terminal",
-  "custom-commands",
-  "npm-install",
-  "express",
-  "html+express+sqlite",
-  "vite+react+express+sqlite",
-  "vite+vue+express+sqlite",
-  "http-preview",
-  "sse-stream",
-  "ws-echo",
-  "hmr",
-  "scss",
-  "react",
-  "vue",
-  "shadcn",
-  "nuxt",
-  "three-app",
-  "child-process",
-  "process-stream",
-  "worker-threads",
-  "multi-boot",
-  "sqlite-wasm",
-  "snapshot-persistence",
+// The example gallery, grouped, with metadata for the branded landing page.
+const GALLERY = [
+  {
+    group: "Core runtime",
+    items: [
+      { slug: "basic", icon: "📦", title: "Basic", desc: "Boot the runtime, write files into the virtual FS, and run a Node script.", tags: ["VFS", "require()", "stdout"] },
+      { slug: "terminal", icon: "⌨️", title: "Terminal", desc: "A real interactive shell (xterm): coreutils + node + npm + git, pipes, redirects and globs, in-tab.", tags: ["xterm", "shell", "coreutils", "git"] },
+      { slug: "custom-commands", icon: "🛠️", title: "Custom commands", desc: "Register your own CLI commands the in-tab shell can execute.", tags: ["shell", "CLI"] },
+      { slug: "npm-install", icon: "📥", title: "npm install", desc: "Install real packages from the npm registry into the in-browser FS.", tags: ["npm", "registry"] },
+      { slug: "git", icon: "🔱", title: "git, in the tab", desc: "A clean-room git running on the in-browser VFS: init, add, commit, diff and log, no backend.", tags: ["git", "VFS", "version control"] },
+      { slug: "child-process", icon: "🧬", title: "Child process", desc: "Spawn child processes and pipe their output back to the page.", tags: ["child_process", "spawn"] },
+      { slug: "process-stream", icon: "🌊", title: "Process streams", desc: "Stream stdout/stderr live from a long-running process.", tags: ["streams", "process"] },
+      { slug: "worker-threads", icon: "🧵", title: "Worker threads", desc: "Real worker_threads with SharedArrayBuffer messaging.", tags: ["workers", "SAB"] },
+      { slug: "multi-boot", icon: "🧩", title: "Multi-boot", desc: "Run several independent runtime instances side by side.", tags: ["multi-instance"] },
+      { slug: "typescript", icon: "🟦", title: "TypeScript", desc: "A real .ts HTTP server, types stripped by esbuild in a worker, previewed live, no build step.", tags: ["TypeScript", "esbuild", "preview"] },
+      { slug: "napi-argon2", icon: "🦀", title: "napi-rs addon (argon2)", desc: "A real Rust crate as a napi-rs wasm32-wasi addon: argon2 password hashing in-tab.", tags: ["napi-rs", "WASM", "Rust"] },
+    ],
+  },
+  {
+    group: "Servers & networking",
+    items: [
+      { slug: "express", icon: "🚂", title: "Express", desc: "An Express server running in a worker thread, previewed live.", tags: ["Express", "HTTP", "worker"] },
+      { slug: "http-preview", icon: "🌐", title: "HTTP preview", desc: "Spin up an HTTP server and preview its responses in an iframe.", tags: ["HTTP", "preview"] },
+      { slug: "sse-stream", icon: "📡", title: "SSE stream", desc: "Server-Sent Events streamed from an in-tab server to the page.", tags: ["SSE", "streaming"] },
+      { slug: "ws-echo", icon: "🔌", title: "WebSocket echo", desc: "A WebSocket echo server bridged into the previewed iframe.", tags: ["WebSocket", "bridge"] },
+    ],
+  },
+  {
+    group: "Frameworks & build",
+    items: [
+      { slug: "react", icon: "⚛️", title: "React + Vite", desc: "Vite 7 + React dev server, installed from npm and previewed live with HMR.", tags: ["React", "Vite", "HMR"] },
+      { slug: "vue", icon: "🟢", title: "Vue + Vite", desc: "Vite + Vue dev server, installed and previewed live in-tab.", tags: ["Vue", "Vite"] },
+      { slug: "shadcn", icon: "💎", title: "Tailwind + shadcn/ui", desc: "Tailwind + shadcn/ui components built and previewed on-device.", tags: ["Tailwind", "shadcn"] },
+      { slug: "nuxt", icon: "⛰️", title: "Nuxt 4", desc: "The heaviest target, a full Nuxt 4 app built (Nitro + Vite) and served.", tags: ["Nuxt", "Nitro", "SSR"] },
+      { slug: "three-app", icon: "🧊", title: "three.js", desc: "A live three.js scene rendered on the GPU, drag to orbit, scroll to zoom.", tags: ["three.js", "WebGL"] },
+      { slug: "scss", icon: "🎨", title: "SCSS", desc: "Compile SCSS to CSS on-device with the real Sass toolchain.", tags: ["Sass", "build"] },
+      { slug: "hmr", icon: "🔥", title: "Hot reload (HMR)", desc: "Edit source from the host and watch it hot-swap with no reload.", tags: ["HMR", "Vite"] },
+      { slug: "vite-build", icon: "📦", title: "Vite build", desc: "Build a Vite app on-device, then serve the production bundle.", tags: ["Vite 7", "build", "preview"] },
+    ],
+  },
+  {
+    group: "Full-stack & data",
+    items: [
+      { slug: "html+express+sqlite", icon: "🗄️", title: "HTML + Express + SQLite", desc: "Full-stack: an Express + SQLite API serving a styled HTML app.", tags: ["Express", "SQLite", "full-stack"] },
+      { slug: "vite+react+express+sqlite", icon: "⚛️", title: "React + Express + SQLite", desc: "A Vite + React front-end talking to an Express + SQLite API.", tags: ["React", "Express", "SQLite"] },
+      { slug: "vite+vue+express+sqlite", icon: "🟢", title: "Vue + Express + SQLite", desc: "A Vite + Vue front-end on an Express + SQLite API.", tags: ["Vue", "Express", "SQLite"] },
+      { slug: "sqlite-wasm", icon: "🗃️", title: "SQLite (WASM)", desc: "SQLite (sql.js / WASM) running queries entirely in-tab.", tags: ["SQLite", "WASM"] },
+      { slug: "snapshot-persistence", icon: "💾", title: "Snapshot & restore", desc: "Snapshot the whole VFS and restore it across reloads.", tags: ["snapshot", "persistence"] },
+      { slug: "workspace-export", icon: "📤", title: "Workspace export", desc: "Export the whole VFS as a .zip or JSON, snapshot/restore, and save to IndexedDB.", tags: ["export", ".zip", "snapshot"] },
+    ],
+  },
 ];
-const INDEX = `<!doctype html><meta charset="utf-8"><title>FoundryNodeEngine examples</title>
-<body style="font-family:monospace;background:#10131a;color:#dfe;padding:32px">
-<h1 style="color:#fff">FoundryNodeEngine — examples</h1>
-<p style="color:#8aa">Each runs real Node.js in your browser tab. Open DevTools for logs.</p>
-<ul style="line-height:2">${EXAMPLES.map((e) => `<li><a style="color:#7cf" href="/${e}/">${e}</a></li>`).join("")}</ul>
-</body>`;
+
+const card = (it) =>
+  `<a class="ff-card" href="/${it.slug}/">
+     <span class="ff-card-icon">${it.icon}</span>
+     <span class="ff-card-title">${it.title}</span>
+     <span class="ff-card-desc">${it.desc}</span>
+     <span class="ff-card-tags">${it.tags.map((t) => `<span>${t}</span>`).join("")}</span>
+   </a>`;
+
+const INDEX = `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${BRAND.engine}, Examples · ${BRAND.product}</title>
+<link rel="icon" href="${BRAND.logo}" />
+<link rel="stylesheet" href="/lib/theme.css" />
+</head>
+<body><div class="ff-app">
+  <header class="ff-header">
+    <img class="ff-logo" src="${BRAND.logo}" alt="${BRAND.companyShort}" />
+    <div class="ff-brand-divider"></div>
+    <div class="ff-brand">
+      <span class="ff-brand-product">${BRAND.product}</span>
+      <span class="ff-brand-sub">${BRAND.editions.join(" · ")}</span>
+    </div>
+    <div class="ff-header-spacer"></div>
+    <div class="ff-header-meta"><b>${BRAND.company}</b><br>${BRAND.owner} · ${BRAND.location}</div>
+  </header>
+
+  <section class="ff-hero">
+    <div class="ff-eyebrow">${BRAND.engine} · example gallery</div>
+    <h1 class="ff-title">Real Node.js, <span class="grad">in the browser tab</span></h1>
+    <p class="ff-subtitle">${BRAND.blurb} Each example below runs it live in your tab. Open DevTools for full logs.</p>
+    <div class="ff-tags"><span class="ff-tag">on-device</span><span class="ff-tag">no backend</span><span class="ff-tag">npm install in-tab</span><span class="ff-tag">live preview</span></div>
+  </section>
+
+  ${GALLERY.map((g) => `<div class="ff-section-label">${g.group}</div><div class="ff-grid">${g.items.map(card).join("")}</div>`).join("")}
+
+  <footer class="ff-footer">
+    <div>${BRAND_TEXT.copyright}</div>
+    <div class="powered"><span>${BRAND_TEXT.systemFull}</span> · powered by <b>${BRAND.engine}</b></div>
+  </footer>
+</div></body></html>`;
 
 function isolation(headers) {
   headers["Cross-Origin-Opener-Policy"] = "same-origin";
@@ -87,14 +157,14 @@ function isolation(headers) {
 createServer((req, res) => {
   let url = req.url.split("?")[0];
 
-  // The service worker — generated, served at root scope with a JS content-type.
+  // The service worker, generated, served at root scope with a JS content-type.
   if (url === "/__sw__.js") {
     res.writeHead(200, { "Content-Type": "text/javascript", "Service-Worker-Allowed": "/", "Cache-Control": "no-store" });
     return res.end(SW);
   }
 
   // esbuild-wasm browser build + wasm binary (same-origin) for the framework
-  // examples — see the VENDOR note above.
+  // examples, see the VENDOR note above.
   if (VENDOR[url]) {
     const { file, type } = VENDOR[url];
     if (!existsSync(file)) {
@@ -116,11 +186,11 @@ createServer((req, res) => {
   const abs = join(root, file);
 
   if (!existsSync(abs) || !statSync(abs).isFile()) {
-    // Carry the isolation headers even on 404 — if a previewed-iframe request
+    // Carry the isolation headers even on 404, if a previewed-iframe request
     // ever falls through to the network (e.g. the SW isn't controlling it yet),
     // the frame still has COEP and isn't blocked outright by the isolated parent.
     res.writeHead(404, isolation({ "Content-Type": "text/plain" }));
-    return res.end(`404 — ${url}`);
+    return res.end(`404, ${url}`);
   }
   res.writeHead(200, isolation({ "Content-Type": TYPES[extname(abs)] || "application/octet-stream" }));
   res.end(readFileSync(abs));

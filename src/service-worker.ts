@@ -269,7 +269,21 @@ self.addEventListener('fetch', (event) => {
     // (even an error page). The happy path already has it (set by the proxy); the
     // fallback declares it too so a not-yet-connected runtime shows a readable
     // message instead of a COEP-blocked blank frame.
-    if (!out) return new Response('FoundryNodeEngine runtime not connected', { status: 503, headers: COEP });
+    if (!out) {
+      // No runtime bound in time — e.g. the page's engine is saturated building
+      // (serving a spawned worker's VFS bridge) and couldn't answer fp:need-bind
+      // within the window. For a DOCUMENT/navigation, serve a tiny self-reloading
+      // page so the iframe retries until the runtime binds + the server is up —
+      // rather than a dead "not connected" message that never recovers. A
+      // subresource/XHR still gets the readable 503 (the document reload re-fetches).
+      if (event.request.mode === 'navigate') {
+        var waitHtml = '<!doctype html><html><head><meta charset="utf-8"><title>Starting…</title></head>'
+          + '<body style="font:14px system-ui;color:#667;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">'
+          + 'Starting FoundryNodeEngine runtime…<script>setTimeout(function(){location.reload();},1200)</script></body></html>';
+        return new Response(waitHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'cross-origin-embedder-policy': 'require-corp', 'cross-origin-resource-policy': 'cross-origin' } });
+      }
+      return new Response('FoundryNodeEngine runtime not connected', { status: 503, headers: COEP });
+    }
     // Null-body statuses (101/204/205/304) MUST NOT carry a body — the Response
     // constructor throws otherwise, rejecting respondWith (Firefox surfaces it as
     // NS_ERROR_CORRUPTED_CONTENT). Vite serves its immutable .vite/deps/*.js with

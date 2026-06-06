@@ -3,52 +3,106 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — multi-boot</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
-      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 260px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
-      .stdout { color: #a8e6a3; } .info { color: #7cf; } .dim { color: #567; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — multiple isolated runtimes</h1>
-    <p>Boot several independent runtimes on the same page — each has its own virtual filesystem, so they never see each other's files.</p>
-    <div id="out"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
-      const el = document.getElementById("out");
-      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "Multiple Isolated Runtimes",
+        subtitle:
+          "Boot several independent <code>FoundryNodeEngine</code> instances on the same page, each gets its own virtual filesystem, " +
+          "module registry, and process environment. They run in parallel and can never see each other's state.",
+        tags: ["multi-instance", "isolation", "VFS", "parallel boot", "sandboxing"],
+        layout: "console",
+        note: "<b>Architecture:</b> Each <code>FoundryNodeEngine.boot()</code> call spawns a separate Worker with its own memory-mapped VFS. Instances share no state and run fully concurrently.",
+      });
+
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — run via `node examples/serve.js`.", "info");
+        if (!self.crossOriginIsolated) {
+          ui.setStatus("not cross-origin isolated, run via `node examples/serve.js`", "bad");
+          log("⚠ not cross-origin isolated, SharedArrayBuffer unavailable. Run via `node examples/serve.js`.", "stderr");
+        } else {
+          ui.setStatus("booting 4 independent runtimes in parallel…");
+        }
 
-        log("booting 3 independent runtimes…", "info");
-        const pods = await Promise.all([1, 2, 3].map((n) =>
-          FoundryNodeEngine.boot({ files: { ["/app/id.txt"]: "runtime-" + n } }),
-        ));
+        log("booting 4 independent runtimes in parallel…", "info");
+        const t0 = performance.now();
 
-        // Each writes a private file; runtimes don't share state.
-        pods.forEach((fp, i) => fp.fs.writeFileSync("/app/secret.txt", "secret of runtime " + (i + 1)));
+        const pods = await Promise.all(
+          ["alpha", "beta", "gamma", "delta"].map((name, i) =>
+            FoundryNodeEngine.boot({
+              files: {
+                ["/app/id.txt"]: `runtime-${name}`,
+                ["/app/config.json"]: JSON.stringify({ name, index: i + 1, role: name === "alpha" ? "primary" : "worker" }),
+                ["/app/compute.js"]: `
+const config = require('/app/config.json');
+const n = config.index * 7;
+const fib = (x) => x <= 1 ? x : fib(x-1) + fib(x-2);
+console.log(JSON.stringify({ runtime: config.name, n, fib_n: fib(n) }));
+                `.trim(),
+              },
+            }),
+          ),
+        );
 
+        const elapsed = (performance.now() - t0).toFixed(0);
+        log(`booted 4 runtimes in ${elapsed} ms ✓\n`, "info");
+
+        // ── each runtime runs its own computation ─────────────────────
+        log("── parallel script execution ─────────────────────────────────", "info");
+        await Promise.all(
+          pods.map((fp, i) => {
+            const name = ["alpha", "beta", "gamma", "delta"][i];
+            return new Promise((resolve) => {
+              fp.on("output", (t) => {
+                log(`[${name}] ${t.replace(/\n$/, "")}`, "stdout");
+                resolve();
+              });
+              fp.run("/app/compute.js");
+            });
+          }),
+        );
+
+        // ── each runtime writes a private file ────────────────────────
+        log("\n── private file writes (each runtime writes its own secret) ──", "info");
         pods.forEach((fp, i) => {
-          const id = fp.fs.readFileSync("/app/id.txt", "utf8");
-          const secret = fp.fs.readFileSync("/app/secret.txt", "utf8");
-          log(`runtime ${i + 1}: id="${id}", secret="${secret}"`, "stdout");
+          const name = ["alpha", "beta", "gamma", "delta"][i];
+          fp.fs.writeFileSync("/app/secret.txt", `secret of runtime-${name} (index ${i + 1})`);
         });
 
-        // Prove isolation: runtime 1 can't see runtime 2's writes.
-        pods[1].fs.writeFileSync("/app/only-in-2.txt", "x");
-        log("\nisolation check — does runtime 1 see runtime 2's file?", "info");
-        log("  runtime 1 has /app/only-in-2.txt: " + pods[0].fs.existsSync("/app/only-in-2.txt"), "stdout");
-        log("  runtime 2 has /app/only-in-2.txt: " + pods[1].fs.existsSync("/app/only-in-2.txt"), "stdout");
-        log("\n→ each runtime is a fully isolated sandbox.", "dim");
+        pods.forEach((fp, i) => {
+          const name = ["alpha", "beta", "gamma", "delta"][i];
+          const id     = fp.fs.readFileSync("/app/id.txt",    "utf8");
+          const secret = fp.fs.readFileSync("/app/secret.txt","utf8");
+          log(`[${name}]  id="${id}"  secret="${secret}"`, "stdout");
+        });
+
+        // ── prove isolation ───────────────────────────────────────────
+        log("\n── isolation proof ───────────────────────────────────────────", "info");
+        pods[0].fs.writeFileSync("/app/only-in-alpha.txt", "exclusive to alpha");
+        pods.forEach((fp, i) => {
+          const name = ["alpha", "beta", "gamma", "delta"][i];
+          const sees = fp.fs.existsSync("/app/only-in-alpha.txt");
+          log(`  [${name}] /app/only-in-alpha.txt exists: ${sees}`, sees ? "stdout" : "dim");
+        });
+
+        // ── cross-write proof ─────────────────────────────────────────
+        log("\n── cross-write isolation (beta writes, alpha cannot see it) ──", "info");
+        pods[1].fs.writeFileSync("/app/beta-private.txt", "beta-eyes-only");
+        const alphaSeesIt = pods[0].fs.existsSync("/app/beta-private.txt");
+        log(`  alpha can see beta's file: ${alphaSeesIt}  → runtimes are fully isolated`, alphaSeesIt ? "stderr" : "stdout");
+
+        log("\n→ " + pods.length + " concurrent runtimes, zero shared state.", "dim");
+
+        ui.setStatus(`${pods.length} isolated runtimes completed ✓`, "good");
       } catch (e) {
-        log("ERROR: " + (e && e.message), "info");
+        log("ERROR: " + (e && e.message), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
     </script>

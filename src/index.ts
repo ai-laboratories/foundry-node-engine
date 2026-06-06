@@ -3,16 +3,9 @@
  * =====================================================================
  *
  * This is FlowFoundry's own original implementation of an in-browser
- * Node.js runtime. It is the engine under Studio Workbench (the vibecode
- * IDE) and the preview runtime for the vibecode-studio `app` resource.
+ * Node.js runtime. It is the engine under the vibecode studio
+ * IDE and the preview runtime for the vibecode-studio `app` resource.
  *
- * WHY IT EXISTS (do not "just add @scelar/nodepod"):
- *   The reference project NodePod is licensed `MIT WITH Commons-Clause`,
- *   which forbids reselling a product whose value substantially derives
- *   from it — incompatible with selling vibe-coded apps. So FoundryNodeEngine is
- *   written from a behavioural spec, not vendored. See the clean-room log
- *   at docs/vibecode-studio/CLEAN-ROOM-LOG.md and decisions CR1–CR10 in
- *   docs/implementation-decisions.md.
  *
  * WHAT LIVES HERE (filled in bottom-up across phases P1–P14):
  *   - memory-volume      the in-memory virtual filesystem (P1)
@@ -151,6 +144,7 @@ export {
   FILE_OPS,
   TEXT,
   searchCommands,
+  miscCommands,
   makeNode,
   NODE_VERSION,
   packageManagers,

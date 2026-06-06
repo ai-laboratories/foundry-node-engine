@@ -42,7 +42,17 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
-interface Job { name: string; range: string; parentDir: string }
+interface Job { name: string; range: string; parentDir: string; optional?: boolean }
+
+// Native-binding packages (oxc-parser, @node-rs/*, @napi-rs/*) publish their
+// per-platform builds as optionalDependencies: `<pkg>-darwin-arm64`,
+// `<pkg>-linux-x64-gnu`, …, and `<pkg>-wasm32-wasi`. The engine can run ONLY the
+// WASM/WASI build (via its napi-wasm host) — the rest are native `.node` binaries
+// it can't load (and would waste bandwidth). So we install just the wasm32-wasi
+// optional deps and skip the platform binaries.
+function isWasmBinding(name: string): boolean {
+  return name.includes("wasm32-wasi");
+}
 
 interface PkgJson {
   dependencies?: Record<string, string>;
@@ -126,13 +136,18 @@ export class PackageInstaller implements PackageInstallerSeam {
     while (wave.length > 0) {
       // Phase 1 — resolve every job in the level concurrently (packuments memoise
       // by name, so a package referenced twice is fetched once).
-      const resolved = await mapLimit(wave, CONCURRENCY, async (job) => {
+      const resolved = (await mapLimit(wave, CONCURRENCY, async (job) => {
         // npm-alias dep: resolve the REAL package; the alias (`job.name`) stays
         // the install-dir + dedup key so the node_modules layout matches it.
         const target = resolveTarget(job.range) ?? { name: job.name, range: job.range };
-        const manifest = await this.registry.resolve(target.name, target.range);
-        return { job, target, manifest };
-      });
+        try {
+          const manifest = await this.registry.resolve(target.name, target.range);
+          return { job, target, manifest };
+        } catch (e) {
+          if (job.optional) return null; // an optional dep that won't resolve → skip (npm does too)
+          throw e;
+        }
+      })).filter((r): r is { job: Job; target: { name: string; range: string }; manifest: VersionManifest } => r !== null);
 
       // Phase 2 — decide layout SEQUENTIALLY in FIFO order (no I/O; identical to
       // a serial install).
@@ -156,17 +171,25 @@ export class PackageInstaller implements PackageInstallerSeam {
 
       // Phase 3 — download + extract concurrently.
       await mapLimit(installs, CONCURRENCY, async ({ job, manifest, installDir }) => {
-        onLog(`+ ${job.name}@${manifest.version}`);
-        const tgz = await this.registry.tarball(manifest);
-        extractTarball(tgz, installDir, vol);
+        try {
+          onLog(`+ ${job.name}@${manifest.version}`);
+          const tgz = await this.registry.tarball(manifest);
+          extractTarball(tgz, installDir, vol);
+        } catch (e) {
+          if (!job.optional) throw e; // optional binding that won't download → skip
+        }
       });
 
-      // Phase 4 — next level: transitive runtime deps (not dev/peer/optional), in
-      // FIFO order so the layout decision stays deterministic.
+      // Phase 4 — next level: transitive runtime `dependencies`, plus the
+      // `wasm32-wasi` optionalDependencies (the native-binding build the engine
+      // can run — see isWasmBinding). FIFO order keeps the layout deterministic.
       const next: Job[] = [];
       for (const { manifest, installDir } of installs) {
         for (const [dn, dr] of Object.entries(manifest.dependencies ?? {})) {
           next.push({ name: dn, range: dr, parentDir: installDir });
+        }
+        for (const [dn, dr] of Object.entries(manifest.optionalDependencies ?? {})) {
+          if (isWasmBinding(dn)) next.push({ name: dn, range: dr, parentDir: installDir, optional: true });
         }
       }
       wave = next;

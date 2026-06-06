@@ -19,8 +19,19 @@ describe("fs sync", () => {
     fs.writeFileSync("/app/a.txt", "hello");
     expect(fs.readFileSync("/app/a.txt", "utf8")).toBe("hello");
     expect(fs.existsSync("a.txt")).toBe(true); // relative resolves against cwd
-    expect(fs.statSync("a.txt").isFile()).toBe(true);
-    expect(fs.statSync("a.txt").size).toBe(5);
+    expect(fs.statSync("a.txt")!.isFile()).toBe(true);
+    expect(fs.statSync("a.txt")!.size).toBe(5);
+  });
+
+  it("statSync/lstatSync honor { throwIfNoEntry: false } (return undefined, no throw)", () => {
+    const { fs } = fsWith("/app");
+    fs.writeFileSync("/app/here.txt", "x");
+    // Missing path: undefined instead of ENOENT — how c12/Nuxt + Vite probe files.
+    expect(fs.statSync("/app/missing.txt", { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.lstatSync("/app/missing.txt", { throwIfNoEntry: false })).toBeUndefined();
+    // Existing path still returns the stat; default still throws.
+    expect(fs.statSync("/app/here.txt", { throwIfNoEntry: false })?.isFile()).toBe(true);
+    expect(() => fs.statSync("/app/missing.txt")).toThrow(/ENOENT/);
   });
 
   it("mkdir recursive + readdir + readdir withFileTypes", () => {
@@ -65,6 +76,20 @@ describe("fs fd table", () => {
     expect(fs.readSync(rfd, buf, 0, 3, 0)).toBe(3);
     expect([...buf]).toEqual([10, 20, 30]);
     fs.closeSync(rfd);
+  });
+
+  it("promises.open returns a FileHandle with stat/read/close (mlly path probe)", async () => {
+    const { fs } = fsWith();
+    fs.writeFileSync("/app/h.bin", new Uint8Array([1, 2, 3, 4]));
+    const handle = await fs.promises.open("/app/h.bin", "r");
+    expect(typeof handle.fd).toBe("number");
+    expect((await handle.stat()).isFile()).toBe(true);
+    const buf = new Uint8Array(4);
+    const { bytesRead } = await handle.read(buf, 0, 4, 0);
+    expect(bytesRead).toBe(4);
+    expect([...buf]).toEqual([1, 2, 3, 4]);
+    expect([...(await handle.readFile() as Uint8Array)]).toEqual([1, 2, 3, 4]);
+    await handle.close();
   });
 });
 

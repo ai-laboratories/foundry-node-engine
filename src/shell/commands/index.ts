@@ -13,6 +13,7 @@ import type { CommandDeps } from "./deps";
 import { FILE_OPS } from "./file-ops";
 import { TEXT } from "./text";
 import { searchCommands } from "./search";
+import { miscCommands } from "./misc";
 import { makeNode } from "./node-cmd";
 import { packageManagers } from "./pkg";
 import { makeGit } from "../git/git-command";
@@ -22,6 +23,7 @@ export function registerShellCommands(shell: Shell, deps: CommandDeps): void {
   shell.registerCommands(FILE_OPS);
   shell.registerCommands(TEXT);
   shell.registerCommands(searchCommands(() => shell.commandNames()));
+  shell.registerCommands(miscCommands(deps, () => shell.commandNames()));
   shell.registerCommand("node", makeNode(deps));
   shell.registerCommands(packageManagers(deps));
   shell.registerCommand("git", makeGit(deps));
@@ -30,6 +32,7 @@ export function registerShellCommands(shell: Shell, deps: CommandDeps): void {
 export { FILE_OPS } from "./file-ops";
 export { TEXT } from "./text";
 export { searchCommands } from "./search";
+export { miscCommands } from "./misc";
 export { makeNode, NODE_VERSION } from "./node-cmd";
 export { packageManagers, makePackageManager } from "./pkg";
 export type { CommandDeps, PackageInstaller, NodeRunner } from "./deps";

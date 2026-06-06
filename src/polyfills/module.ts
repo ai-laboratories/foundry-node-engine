@@ -33,16 +33,37 @@ export function createModule(makeRequire: (fromDir: string) => RequireFn) {
     return builtinList().includes(bare);
   }
 
+  // Node's `Module._nodeModulePaths(from)` — the list of `node_modules` dirs a
+  // require from `from` searches, walking up to root (skipping `node_modules`
+  // segments themselves). Internal API, but loaders depend on it: jiti (which
+  // c12/Nuxt use to load `.ts` config) calls it to seed a module's search paths.
+  function nodeModulePaths(from: string): string[] {
+    const abs = posixPath.resolve(from);
+    if (abs === "/") return ["/node_modules"];
+    const segs = abs.split("/");
+    const paths: string[] = [];
+    for (let i = segs.length; i > 0; i--) {
+      const dir = segs.slice(0, i).join("/") || "/";
+      if (posixPath.basename(dir) === "node_modules") continue;
+      paths.push((dir === "/" ? "" : dir) + "/node_modules");
+    }
+    return paths;
+  }
+
   // Minimal `Module` class (some packages reference `Module.prototype` or
   // `Module._cache`). We don't expose the internal loader — `createRequire`
   // is the supported entry.
   class Module {
     exports: unknown = {};
-    constructor(public id = "") {}
+    paths: string[];
+    constructor(public id = "") {
+      this.paths = nodeModulePaths(id ? posixPath.dirname(id) : "/");
+    }
     static createRequire = createRequire;
     static isBuiltin = isBuiltin;
     static builtinModules = builtinList();
     static _cache: Record<string, unknown> = {};
+    static _nodeModulePaths = nodeModulePaths;
     static syncBuiltinESMExports(): void {}
     static findSourceMap(): undefined {
       return undefined;

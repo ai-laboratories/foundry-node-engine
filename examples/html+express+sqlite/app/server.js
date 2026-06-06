@@ -1,4 +1,4 @@
-// A real Express + SQLite service — the secure back end.
+// A real Express + SQLite service, the secure back end.
 // =====================================================
 // This is a normal source file (installed deps + run by the runtime). It is the
 // reference for "secure DB calls": every value that touches SQL is bound as a
@@ -13,7 +13,7 @@ const express = require("express");
 const initSqlJs = require("sql.js");
 
 const DB_PATH = "/project/projects.db";
-const STATUSES = ["planning", "active", "done"]; // allow-list — never trust client input
+const STATUSES = ["planning", "active", "done"]; // allow-list, never trust client input
 
 (async () => {
   // sql.js needs its wasm; init once at boot, then the DB API is synchronous.
@@ -45,7 +45,7 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
   };
 
   const app = express();
-  // Parse JSON bodies, but cap the size — an unbounded body is a trivial DoS.
+  // Parse JSON bodies, but cap the size, an unbounded body is a trivial DoS.
   app.use(express.json({ limit: "16kb" }));
 
   // Serve the static front end (a normal .html file in the VFS). Read FRESH on
@@ -67,19 +67,19 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
     for (const res of clients) res.write("data: reload\n\n");
   });
 
-  // READ — return every project as JSON.
+  // READ, return every project as JSON.
   app.get("/api/projects", (_req, res) => {
     res.json({ projects: listProjects() });
   });
 
-  // CREATE — validate, then INSERT with bound parameters.
+  // CREATE, validate, then INSERT with bound parameters.
   app.post("/api/projects", (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const description = typeof body.description === "string" ? body.description.trim() : "";
     const status = typeof body.status === "string" ? body.status : "planning";
 
-    // Server-side validation — never rely on the browser's checks alone.
+    // Server-side validation, never rely on the browser's checks alone.
     const errors = [];
     if (!name) errors.push("name is required");
     if (name.length > 80) errors.push("name must be 80 characters or fewer");
@@ -87,7 +87,7 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
     if (!STATUSES.includes(status)) errors.push(`status must be one of: ${STATUSES.join(", ")}`);
     if (errors.length) return res.status(400).json({ errors });
 
-    // Parameterized INSERT — `?` placeholders, values bound separately. This is
+    // Parameterized INSERT, `?` placeholders, values bound separately. This is
     // the line that makes the call injection-proof.
     db.run("INSERT INTO projects (name, description, status, created_at) VALUES (?, ?, ?, ?)", [
       name,
@@ -99,7 +99,16 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
     res.status(201).json({ projects: listProjects() });
   });
 
-  app.listen(3000, () => console.log("html+express+sqlite listening on :3000 — db at " + DB_PATH));
+  // DELETE, remove a project by id (parameterized, safe from injection).
+  app.delete("/api/projects/:id", (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ errors: ["invalid id"] });
+    db.run("DELETE FROM projects WHERE id = ?", [id]);
+    persist();
+    res.json({ projects: listProjects() });
+  });
+
+  app.listen(3000, () => console.log("html+express+sqlite listening on :3000, db at " + DB_PATH));
 })().catch((err) => {
   console.error("server failed to start:", (err && err.stack) || err);
   process.exitCode = 1;

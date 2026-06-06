@@ -86,6 +86,7 @@ const ERRNO: Record<string, number> = {
   ENOTDIR: -20,
   EISDIR: -21,
   EINVAL: -22,
+  ELOOP: -40,
   ENOTEMPTY: -39,
 };
 const ERR_MSG: Record<string, string> = {
@@ -94,6 +95,7 @@ const ERR_MSG: Record<string, string> = {
   ENOTDIR: "not a directory",
   EISDIR: "illegal operation on a directory",
   EINVAL: "invalid argument",
+  ELOOP: "too many symbolic links encountered",
   ENOTEMPTY: "directory not empty",
 };
 
@@ -290,7 +292,7 @@ export class MemoryVolume {
   }
 
   /** Locate a node WITHOUT following a terminal symlink (used by lstat). */
-  private locateRaw(norm: string): VolumeNode | null {
+  private locateRaw(norm: string, depth = 0): VolumeNode | null {
     if (norm === "/") return this.root;
     let cur: VolumeNode = this.root;
     const segs = norm.slice(1).split("/");
@@ -300,7 +302,7 @@ export class MemoryVolume {
       if (!next) return null;
       // Intermediate symlinks are resolved so paths through links work.
       if (next.kind === "symlink" && i < segs.length - 1) {
-        const tgt = this.locate(next.target!);
+        const tgt = this.locate(this.normalize(next.target!), depth + 1);
         if (!tgt) return null;
         cur = tgt;
       } else {
@@ -310,10 +312,13 @@ export class MemoryVolume {
     return cur;
   }
 
-  /** Locate a node, following a terminal symlink to its target. */
-  private locate(norm: string): VolumeNode | null {
-    const node = this.locateRaw(norm);
-    if (node && node.kind === "symlink") return this.locate(this.normalize(node.target!));
+  /** Locate a node, following a terminal symlink to its target. `depth` bounds
+   *  symlink resolution so a CYCLE raises ELOOP instead of blowing the stack
+   *  (which would surface as an uncatchable EUNKNOWN over the VFS bridge). */
+  private locate(norm: string, depth = 0): VolumeNode | null {
+    if (depth > 40) throw makeSystemError("ELOOP", "stat", norm);
+    const node = this.locateRaw(norm, depth);
+    if (node && node.kind === "symlink") return this.locate(this.normalize(node.target!), depth + 1);
     return node;
   }
 
@@ -385,7 +390,15 @@ export class MemoryVolume {
   }
 
   existsSync(p: string): boolean {
-    return this.locate(this.normalize(p)) !== null;
+    // Node's `fs.existsSync` NEVER throws — ANY error (a symlink cycle/ELOOP, a
+    // path component that isn't a directory, …) just means "does not exist". A
+    // throw here would propagate over the VFS bridge as an EUNKNOWN that crashes
+    // module resolvers (Nuxt/Nitro's `resolve`), which expect a plain boolean.
+    try {
+      return this.locate(this.normalize(p)) !== null;
+    } catch {
+      return false;
+    }
   }
 
   // ===== Read / write ======================================================

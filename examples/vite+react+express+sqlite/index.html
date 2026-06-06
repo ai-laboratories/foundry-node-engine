@@ -3,49 +3,47 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — Vite + React + Express + SQLite</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 10px; max-width: 860px; }
-      code { color: #7cf; }
-      .note { background: #1a1530; border: 1px solid #5a3; border-left: 3px solid #fc6; border-radius: 6px; padding: 10px 12px; font-size: 12.5px; color: #fd9; margin-bottom: 12px; max-width: 860px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 8px; min-height: 18px; }
-      #log { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 12px; max-height: 200px; overflow: auto; font-size: 12px; line-height: 1.55; margin-bottom: 12px; white-space: pre-wrap; }
-      #log .info { color: #7cf; } #log .stdout { color: #a8e6a3; } #log .stderr { color: #e68a8a; } #log .dim { color: #678; }
-      iframe { width: 100%; height: 560px; border: 1px solid #283; border-radius: 8px; background: #fff; }
-    </style>
     <!-- esbuild-wasm (left external from the bundle) loaded same-origin for Vite. -->
     <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
   </head>
   <body>
-    <h1>FoundryNodeEngine — Vite + React + Express + SQLite (two worker threads)</h1>
-    <p>
-      A full-stack app split across <strong>two worker threads</strong>: the <strong>Vite</strong> dev server (React + HMR)
-      runs on one worker (<code>:5173</code>, previewed below); the <strong>Express + SQLite</strong> API runs on a
-      second worker (<code>:3000</code>). The React app fetches the API across the thread boundary via the engine's
-      preview route. The page's main thread does none of this work. (Needs network + a Chromium browser.)
-    </p>
-    <div class="note">⚠ <b>STATUS-SURFACING HARNESS.</b> Real dev-server boots are iterative — the log shows exactly how far it gets. Working = the projects app renders in the frame and submissions persist to SQLite.</div>
-    <div id="status">starting…</div>
-    <div id="log"></div>
-    <iframe id="preview" title="vite+react+express+sqlite preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
       import { makeBatchedLog } from "../lib/log.js";
 
-      const status = (t) => (document.getElementById("status").textContent = t);
-      // Batched renderer (lib/log.js) — full per-line narration without layout
-      // thrash, so the FP_WORKER_TRACE flood from both workers stays smooth.
-      const log = makeBatchedLog(document.getElementById("log"));
+      const ui = mountShell({
+        title: "Vite + React + Express + SQLite",
+        eyebrow: "Foundry Node Engine · full-stack, two worker threads",
+        subtitle:
+          "A full-stack app across <code>two worker threads</code>: Vite dev server (React + HMR) on <code>:5173</code> " +
+          "and Express + SQLite API on <code>:3000</code>. The React app fetches the API through the engine's " +
+          "preview route, the page's main thread does none of this work.",
+        tags: ["Vite", "React", "Express", "SQLite"],
+        layout: "preview",
+        addr: "http://localhost:5173/ · in-tab preview",
+        note: "<b>Status-surfacing harness.</b> Real dev-server boots are iterative, the log shows exactly how far it gets. Working = the projects app renders in the frame and submissions persist to SQLite.",
+      });
+
+      // Batched renderer, full per-line narration without layout thrash,
+      // so the FP_WORKER_TRACE flood from both workers stays smooth.
+      const log = makeBatchedLog(ui.logEl);
+      const setStatus = (t) => {
+        ui.statusEl.textContent = t;
+        const wrap = ui.statusEl.closest(".ff-status");
+        if (wrap) {
+          const bad = /ERROR|failed|timed out/.test(t);
+          const good = /✅|WORKING/.test(t) && !bad;
+          wrap.classList.toggle("is-good", good);
+          wrap.classList.toggle("is-bad", bad);
+        }
+      };
 
       try {
-        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
 
         const files = await loadFiles("./app/", {
           "/app/package.json": "package.json",
@@ -57,7 +55,7 @@
           "/app/server.js": "server.js",
         });
 
-        status("booting engine…");
+        setStatus("booting engine…");
         const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
         const fp = await FoundryNodeEngine.boot({
           swUrl: "/__sw__.js",
@@ -68,14 +66,14 @@
         fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
         fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "dim"));
 
-        status("npm install vite + react + express + sql.js … (real install — can take a while)");
+        setStatus("npm install vite + react + express + sql.js … (real install, can take a while)");
         log("$ npm install vite @vitejs/plugin-react react react-dom express sql.js", "info");
         // @vitejs/plugin-react gives React Fast Refresh (state-preserving HMR).
         const inst = await fp.install(["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19", "express", "sql.js"]);
         if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
         log("install done ✓", "stdout");
 
-        // ws: true also wires the WebSocket bridge — Vite's HMR rides it.
+        // ws: true also wires the WebSocket bridge, Vite's HMR rides it.
         await bindRuntimeToServiceWorker(fp, { ws: true });
 
         // Wait for BOTH servers to announce (mirrored from their workers into the
@@ -100,13 +98,13 @@
           ...TRACE,
         };
 
-        status("spawning two workers: Vite (:5173) + Express/SQLite (:3000)…");
-        log("$ node dev-vite.js   (worker 1 — Vite dev server)", "info");
+        setStatus("spawning two workers: Vite (:5173) + Express/SQLite (:3000)…");
+        log("$ node dev-vite.js   (worker 1, Vite dev server)", "info");
         const vite = fp.spawn("node", ["/app/dev-vite.js"], { env: viteEnv });
         vite.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         vite.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
-        log("$ node server.js     (worker 2 — Express + SQLite API)", "info");
+        log("$ node server.js     (worker 2, Express + SQLite API)", "info");
         const api = fp.spawn("node", ["/app/server.js"], { env: TRACE });
         api.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         api.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
@@ -115,11 +113,13 @@
         const timeout = new Promise((_r, reject) => setTimeout(() => reject(new Error("timed out waiting for :" + [...want].join(", :"))), 120000));
         await Promise.race([bothReady, timeout]);
 
-        status("✅ WORKING — Vite (:5173) + Express/SQLite (:3000), each on its own worker");
-        log("both servers up — previewing :5173", "info");
-        document.getElementById("preview").src = previewUrl(5173, "/");
+        setStatus("✅ WORKING, Vite (:5173) + Express/SQLite (:3000), each on its own worker");
+        log("both servers up, previewing :5173", "info");
+        const pUrl = previewUrl(5173, "/");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
       } catch (e) {
-        status("ERROR: " + (e && e.message));
+        setStatus("ERROR: " + (e && e.message));
         log("ERROR: " + (e && e.message), "stderr");
         console.error(e);
       }

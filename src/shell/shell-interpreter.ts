@@ -69,7 +69,7 @@ export class Interpreter {
   }
 
   // Throw if a command result is a Promise (the command is non-trivially
-  // async). Like NodePod, such commands run synchronously only via the
+  // async). Such commands run synchronously only via the
   // worker-mode SAB blocking path (the caller blocks on the sync-channel while
   // the shell-host thread runs them) — that path lands with the SDK worker
   // model (P14). On this thread, without that channel, it can't block, so we

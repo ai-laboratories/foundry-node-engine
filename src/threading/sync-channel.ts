@@ -26,8 +26,22 @@ const REQ_SEQ = 0;
 const RES_SEQ = 1;
 const LEN = 2;
 const STATUS = 3;
+const HASH = 4; // FNV-1a of the payload — detects a torn/corrupt cross-thread transfer
+const ECHO = 5; // the request id the server is responding to — detects a request/response DESYNC
 const STATUS_OK = 0;
 const STATUS_ERR = 1;
+
+// 32-bit FNV-1a over the payload. Cheap, and a mismatch on the reader side proves
+// the shared-memory transfer was torn (e.g. read before fully written / a grow
+// race) instead of silently handing back corrupt bytes that crash much later.
+function fnv1a(bytes: Uint8Array): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return h | 0; // to int32 (Atomics store/load are int32)
+}
 
 const DEFAULT_INITIAL = 1 << 20; // 1 MiB
 const DEFAULT_MAX = 256 << 20; // 256 MiB
@@ -44,7 +58,7 @@ export function createSyncChannel(initial = DEFAULT_INITIAL, max = DEFAULT_MAX):
   // Growable SAB requires a modern engine (Node 20+, Chrome 111+). We require
   // it (single way, CR7) rather than branch on a fixed fallback buffer.
   const data = new SharedArrayBuffer(initial, { maxByteLength: max });
-  return { control: new SharedArrayBuffer(16), data };
+  return { control: new SharedArrayBuffer(24), data }; // 6 × int32 (REQ/RES/LEN/STATUS/HASH/ECHO)
 }
 
 const enc = new TextEncoder();
@@ -104,8 +118,9 @@ export class SyncChannelController {
   request(bytes: Uint8Array): Uint8Array {
     writePayload(this.handle, bytes);
     Atomics.store(this.ctrl, LEN, bytes.length);
+    Atomics.store(this.ctrl, HASH, fnv1a(bytes));
     Atomics.store(this.ctrl, STATUS, STATUS_OK);
-    Atomics.add(this.ctrl, REQ_SEQ, 1);
+    const myReq = Atomics.add(this.ctrl, REQ_SEQ, 1) + 1; // this request's id (post-increment value)
     Atomics.notify(this.ctrl, REQ_SEQ);
     // Fast path: spin-check for a response already produced by the parallel
     // server thread, skipping the futex entirely when it's ready quickly.
@@ -119,6 +134,19 @@ export class SyncChannelController {
     this.lastRes = Atomics.load(this.ctrl, RES_SEQ);
     const len = Atomics.load(this.ctrl, LEN);
     const payload = readPayload(this.handle, len);
+    const echo = Atomics.load(this.ctrl, ECHO);
+    if (echo !== myReq) {
+      // The server answered a DIFFERENT request than the one we sent — a
+      // request/response desync. Loud is far better than a wrong stat/exists
+      // value silently flowing into the resolver.
+      throw new Error(`sync-channel: response desync (got req ${echo}, expected ${myReq})`);
+    }
+    const want = Atomics.load(this.ctrl, HASH);
+    if (fnv1a(payload) !== want) {
+      // The shared-memory response was torn — surface it loudly instead of
+      // returning corrupt bytes that crash unpredictably much later.
+      throw new Error(`sync-channel: corrupt response (len=${len}, hash ${fnv1a(payload)} ≠ ${want})`);
+    }
     if (Atomics.load(this.ctrl, STATUS) === STATUS_ERR) {
       throw new Error(dec.decode(payload));
     }
@@ -144,16 +172,20 @@ export async function serveSyncChannel(
     lastReq = Atomics.load(ctrl, REQ_SEQ);
     const req = readPayload(handle, Atomics.load(ctrl, LEN));
     try {
+      if (fnv1a(req) !== Atomics.load(ctrl, HASH)) throw new Error("sync-channel: corrupt request");
       const res = await handler(req);
       writePayload(handle, res);
       Atomics.store(ctrl, LEN, res.length);
+      Atomics.store(ctrl, HASH, fnv1a(res));
       Atomics.store(ctrl, STATUS, STATUS_OK);
     } catch (e) {
       const msg = enc.encode(e instanceof Error ? e.message : String(e));
       writePayload(handle, msg);
       Atomics.store(ctrl, LEN, msg.length);
+      Atomics.store(ctrl, HASH, fnv1a(msg));
       Atomics.store(ctrl, STATUS, STATUS_ERR);
     }
+    Atomics.store(ctrl, ECHO, lastReq); // tell the controller which request this answers
     Atomics.add(ctrl, RES_SEQ, 1);
     Atomics.notify(ctrl, RES_SEQ);
   }
@@ -189,16 +221,20 @@ export function serveSyncChannelAsync(
       lastReq = Atomics.load(ctrl, REQ_SEQ);
       const req = readPayload(handle, Atomics.load(ctrl, LEN));
       try {
+        if (fnv1a(req) !== Atomics.load(ctrl, HASH)) throw new Error("sync-channel: corrupt request");
         const out = await handler(req);
         writePayload(handle, out);
         Atomics.store(ctrl, LEN, out.length);
+        Atomics.store(ctrl, HASH, fnv1a(out));
         Atomics.store(ctrl, STATUS, STATUS_OK);
       } catch (e) {
         const msg = enc.encode(e instanceof Error ? e.message : String(e));
         writePayload(handle, msg);
         Atomics.store(ctrl, LEN, msg.length);
+        Atomics.store(ctrl, HASH, fnv1a(msg));
         Atomics.store(ctrl, STATUS, STATUS_ERR);
       }
+      Atomics.store(ctrl, ECHO, lastReq); // tell the controller which request this answers
       Atomics.add(ctrl, RES_SEQ, 1);
       Atomics.notify(ctrl, RES_SEQ);
     }

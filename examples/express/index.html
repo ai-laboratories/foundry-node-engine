@@ -3,51 +3,70 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — Express</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 12px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; white-space: pre-wrap; }
-      iframe { width: 100%; height: 420px; border: 1px solid #283; border-radius: 8px; background: #fff; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — Express</h1>
-    <p>Installs the real <code>express</code> package from npm into the in-browser FS, runs an Express server, and previews it live. (Needs network + a Chromium browser.)</p>
-    <div id="status">starting…</div>
-    <iframe id="preview" title="express preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine, previewUrl, collectStream } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
-      const status = (t) => (document.getElementById("status").textContent = t);
+
+      const ui = mountShell({
+        title: "Express",
+        eyebrow: "Foundry Node Engine · npm install · Express",
+        subtitle:
+          "Installs the real <code>express</code> package from npm into the in-browser FS, " +
+          "runs an Express server in the runtime, and previews it live. " +
+          "The entire install + boot happens on-device, no backend required.",
+        tags: ["Express", "HTTP", "npm install", "live preview"],
+        layout: "preview",
+        previewHeight: 500,
+        addr: "http://localhost:3000/ · in-tab preview",
+        note: "Needs network access for <code>npm install express</code> and a Chromium-based browser.",
+      });
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
+
+        ui.setStatus("loading app files…");
+        log("loading app files from ./app/…", "info");
 
         const files = await loadFiles("./app/", { "/app/package.json": "package.json", "/app/server.js": "server.js" });
+
+        ui.setStatus("booting FoundryNodeEngine…");
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
 
-        status("npm install express … (this pulls in ~50 packages)");
+        ui.setStatus("npm install express… (~50 packages)");
+        log("$ npm install express", "info");
         const inst = await fp.install(["express"]);
         if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
+        log("✓ install complete", "stdout");
 
+        ui.setStatus("binding service worker…");
+        log("binding service worker proxy…", "info");
         await bindRuntimeToServiceWorker(fp);
 
         fp.run("/app/server.js");
+
         // Sanity-check the server directly (no SW needed) before showing the iframe.
-        // `probe.body` is a ReadableStream (P14a) — drain it to bytes with the
+        // `probe.body` is a ReadableStream (P14a), drain it to bytes with the
         // engine's `collectStream` helper, then decode.
         const probe = await fp.request(3000, { path: "/api/hello" });
         const probeBytes = await collectStream(probe.body);
-        status("express listening on :" + fp.port() + " — /api/hello → " + new TextDecoder().decode(probeBytes));
-        document.getElementById("preview").src = previewUrl(3000, "/");
+        const probeText = new TextDecoder().decode(probeBytes);
+        log("✓ /api/hello → " + probeText, "stdout");
+
+        const pUrl = previewUrl(3000, "/");
+        ui.setStatus("✅ Express running on :" + fp.port() + ", /api/hello OK", "good");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        log("✓ Express server live, previewing in the iframe", "stdout");
       } catch (e) {
-        status("ERROR: " + (e && e.message));
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
     </script>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- esbuild-wasm (the TS transform) is loaded same-origin; see serve.js. -->
+    <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+      import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
+
+      const ui = mountShell({
+        title: "TypeScript, no build step",
+        eyebrow: "Foundry Node Engine · esbuild transform",
+        subtitle:
+          "A real <code>.ts</code> HTTP server runs on-device, its types, interfaces, enums and generics " +
+          "stripped on the fly by esbuild in a worker thread, then executed by <code>node</code>. The page in " +
+          "the frame below is rendered by that typed server. No <code>tsc</code>, no build, no config.",
+        tags: ["TypeScript", "esbuild", "worker thread", "no build step"],
+        layout: "preview",
+        previewHeight: 520,
+        addr: "http://localhost:3000/ · in-tab preview",
+        note: "Requires Cross-Origin Isolation, run the example via <b>node examples/serve.js</b>.",
+      });
+      const log = ui.log;
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
+        if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
+
+        ui.setStatus("loading .ts source…");
+        log("loading TypeScript source from ./app/…", "info");
+        const files = await loadFiles("./app/", { "/app/people.ts": "people.ts", "/app/server.ts": "server.ts" });
+        log("// people.ts  (enum · interface · generic — all erased at load)", "dim");
+        log(files["/app/people.ts"], "info");
+        log("\n// server.ts  (a Node http server, in TypeScript)", "dim");
+        log(files["/app/server.ts"], "info");
+
+        ui.setStatus("booting FoundryNodeEngine…");
+        log("\nbooting FoundryNodeEngine…", "info");
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({
+          swUrl: "/__sw__.js",
+          files,
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+        });
+
+        ui.setStatus("binding service worker…");
+        await bindRuntimeToServiceWorker(fp);
+
+        // Announce when the TS server is listening on :3000 (mirrored from its
+        // worker into the main registry), so we preview only once it's ready.
+        const ready = new Promise((resolve) =>
+          fp.on("server-ready", (port) => {
+            if (port === 3000) resolve();
+          }),
+        );
+
+        // A worker realm has no import map, so esbuild's transform (sync, via
+        // Atomics.wait — legal off the main thread) needs its asset URLs in env.
+        // Add `?trace` to the URL to narrate the worker's esbuild lifecycle.
+        const env = {
+          FP_ESBUILD_WASM_URL: location.origin + "/vendor/esbuild.wasm",
+          FP_ESBUILD_MODULE_URL: location.origin + "/vendor/esbuild-wasm.js",
+          ...(new URLSearchParams(location.search).has("trace") ? { FP_WORKER_TRACE: "1" } : {}),
+        };
+
+        ui.setStatus("running server.ts in a worker thread…");
+        log("\n$ node server.ts   (esbuild strips the types in a worker, then runs it)", "info");
+        const proc = fp.spawn("node", ["/app/server.ts"], { env });
+        proc.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        proc.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        const timeout = new Promise((_r, reject) => setTimeout(() => reject(new Error("timed out waiting for :3000")), 30000));
+        await Promise.race([ready, timeout]);
+
+        const pUrl = previewUrl(3000, "/");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        ui.setStatus("done ✓ — TypeScript server live on :3000, no build step", "good");
+        log("✓ server up, previewing :3000 in the frame above", "stdout");
+      } catch (e) {
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

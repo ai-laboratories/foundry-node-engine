@@ -164,11 +164,30 @@ export class VfsClient {
     this.trace = trace;
   }
 
+  // Idempotent read ops — safe to retry on a transient bridge error.
+  private static READ_OPS = new Set(["exists", "stat", "lstat", "readFile", "readdir", "realpath", "readlink", "access"]);
+
   // Send one op and return its decoded value, or throw the preserved error.
   private call(op: string, args: unknown[]): unknown {
     this.trace?.(`vfs ${op} ${args[0] ?? ""} →`);
-    const resBytes = this.ctrl.request(encodeText(JSON.stringify({ op, args })));
-    const res = JSON.parse(decodeText(resBytes)) as { v?: unknown; e?: { message: string; code: string } };
+    const retryable = VfsClient.READ_OPS.has(op);
+    const reqBytes = encodeText(JSON.stringify({ op, args }));
+    let res: { v?: unknown; e?: { message: string; code: string } };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = JSON.parse(decodeText(this.ctrl.request(reqBytes))) as typeof res;
+      } catch (e) {
+        // A transient channel fault (a torn transfer / desync caught by the
+        // sync-channel integrity checks) — retry idempotent reads rather than let
+        // a one-off corrupt the build (a wrong ENOENT breaks module resolution).
+        if (retryable && attempt < 3) continue;
+        throw e;
+      }
+      // EUNKNOWN is the bridge's code for an UNEXPECTED (code-less) server error —
+      // intermittent in practice; a wrong `false`/ENOENT from it breaks resolvers.
+      if (res.e && res.e.code === "EUNKNOWN" && retryable && attempt < 3) continue;
+      break;
+    }
     this.trace?.(`vfs ${op} ${args[0] ?? ""} ←${res.e ? " ERR " + res.e.code : ""}`);
     if (res.e) throw makeSystemError(res.e.code as never, op, String(args[0]));
     return res.v;
@@ -187,7 +206,14 @@ export class VfsClient {
   }
 
   existsSync(p: string): boolean {
-    return this.call("exists", [p]) as boolean;
+    // `existsSync` MUST NOT throw (Node contract) — even if the bridge itself
+    // errors, "couldn't determine" means "treat as absent". A throw here crashes
+    // module resolvers (Nuxt/Nitro's `resolve`) that assume a plain boolean.
+    try {
+      return this.call("exists", [p]) as boolean;
+    } catch {
+      return false;
+    }
   }
   readFileSync(p: string, encoding?: "utf8" | "utf-8"): Uint8Array | string {
     const { b } = this.call("readFile", [p]) as { b: string };
@@ -203,10 +229,17 @@ export class VfsClient {
     this.call("appendFile", [p, bytesToBase64(bytes)]);
   }
   statSync(p: string): FileStat {
-    return fromWireStat(this.call("stat", [p]) as WireStat);
+    return fromWireStat(this.expectStat(this.call("stat", [p]), "stat", p));
   }
   lstatSync(p: string): FileStat {
-    return fromWireStat(this.call("lstat", [p]) as WireStat);
+    return fromWireStat(this.expectStat(this.call("lstat", [p]), "lstat", p));
+  }
+  // A successful stat always returns a wire-stat object; a null/undefined here
+  // means something went wrong upstream — surface a proper ENOENT rather than
+  // crashing in fromWireStat with "can't access mtimeMs".
+  private expectStat(v: unknown, op: string, p: string): WireStat {
+    if (v == null || typeof v !== "object") throw makeSystemError("ENOENT", op, p);
+    return v as WireStat;
   }
   readdirSync(p: string): string[] {
     return this.call("readdir", [p]) as string[];

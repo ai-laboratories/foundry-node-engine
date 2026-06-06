@@ -1,4 +1,4 @@
-// Worker 2 — the Express + SQLite API. Runs on its OWN thread (a separate
+// Worker 2, the Express + SQLite API. Runs on its OWN thread (a separate
 // engine + server registry), independent of the Vite worker. Same secure-DB
 // rules as the html+express+sqlite example: every value that touches SQL is
 // bound as a PARAMETER (never concatenated), inputs are validated server-side,
@@ -8,7 +8,7 @@ const express = require("express");
 const initSqlJs = require("sql.js");
 
 const DB_PATH = "/project/projects.db";
-const STATUSES = ["planning", "active", "done"]; // allow-list — never trust client input
+const STATUSES = ["planning", "active", "done"]; // allow-list, never trust client input
 
 (async () => {
   const SQL = await initSqlJs({ wasmBinary: fs.readFileSync(require.resolve("sql.js/dist/sql-wasm.wasm")) });
@@ -53,7 +53,7 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
     if (!STATUSES.includes(status)) errors.push(`status must be one of: ${STATUSES.join(", ")}`);
     if (errors.length) return res.status(400).json({ errors });
 
-    // Parameterized INSERT — bound values, injection-proof.
+    // Parameterized INSERT, bound values, injection-proof.
     db.run("INSERT INTO projects (name, description, status, created_at) VALUES (?, ?, ?, ?)", [
       name,
       description,
@@ -64,7 +64,15 @@ const STATUSES = ["planning", "active", "done"]; // allow-list — never trust c
     res.status(201).json({ projects: listProjects() });
   });
 
-  app.listen(3000, () => console.log("[api] express listening on :3000 — db at " + DB_PATH));
+  app.delete("/api/projects/:id", (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "invalid id" });
+    db.run("DELETE FROM projects WHERE id = ?", [id]);
+    persist();
+    res.json({ projects: listProjects() });
+  });
+
+  app.listen(3000, () => console.log("[api] express listening on :3000, db at " + DB_PATH));
 })().catch((err) => {
   console.error("[api] failed to start:", (err && err.stack) || err);
   process.exitCode = 1;

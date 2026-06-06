@@ -80,6 +80,19 @@ export interface FoundryNodeEngineBootOptions {
  *    - `exit` (code) — the runtime was disposed */
 export type FoundryNodeEngineEvent = "output" | "error" | "server-ready" | "port" | "preview-message" | "exit";
 
+/** Argument tuples per engine event — types the `on`/`once` listeners so a
+ *  consumer's `fp.on('server-ready', (port, url) => …)` gets `port: number`,
+ *  `url: string` (the base `EventEmitter` keeps its permissive `unknown[]`
+ *  signature for any other event). */
+export interface FoundryNodeEngineEventMap {
+  output: [text: string];
+  error: [text: string];
+  "server-ready": [port: number, url: string];
+  port: [port: number, type: "open" | "close", url: string];
+  "preview-message": [data: { type?: string; [key: string]: unknown }];
+  exit: [code: number];
+}
+
 /** A workspace export encoding (P14d, WebContainer `export` parity). */
 export type ExportFormat = "json" | "binary" | "zip";
 
@@ -93,6 +106,19 @@ export class FoundryNodeEngine extends EventEmitter {
   private env: Record<string, string>;
   private lastPort: number | undefined;
   private terminals = new Set<TerminalSession>();
+
+  // Typed `on`/`once` — a known event narrows its listener's args; the widening
+  // fallback overload preserves arbitrary `.on(event, …)` (meta-events, etc.).
+  on<E extends keyof FoundryNodeEngineEventMap>(event: E, listener: (...args: FoundryNodeEngineEventMap[E]) => void): this;
+  on(event: string | symbol, listener: (...args: any[]) => void): this;
+  on(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.on(event, listener);
+  }
+  once<E extends keyof FoundryNodeEngineEventMap>(event: E, listener: (...args: FoundryNodeEngineEventMap[E]) => void): this;
+  once(event: string | symbol, listener: (...args: any[]) => void): this;
+  once(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.once(event, listener);
+  }
 
   private constructor(opts: FoundryNodeEngineBootOptions) {
     super();

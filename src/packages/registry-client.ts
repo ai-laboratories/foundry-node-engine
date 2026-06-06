@@ -12,6 +12,27 @@
 
 import { maxSatisfying, parse as parseSemver } from "./semver";
 import { resolveFetch } from "../helpers/fetch";
+import { sha512 } from "@noble/hashes/sha2.js";
+import { sha1 } from "@noble/hashes/legacy.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
+// Verify a downloaded tarball against the packument's integrity/shasum. A silent
+// partial/truncated download otherwise extracts only the early tar entries
+// (package.json) and drops later ones (dist/**) — yielding a package that
+// "installs" but is missing files (e.g. `Cannot find module 'exsolve'`).
+// Returns null when valid, else a human-readable mismatch reason.
+function checkTarballIntegrity(bytes: Uint8Array, dist: { integrity?: string; shasum?: string }): string | null {
+  if (dist.integrity && dist.integrity.startsWith("sha512-")) {
+    const want = dist.integrity.slice("sha512-".length);
+    const got = btoa(String.fromCharCode(...sha512(bytes)));
+    return got === want ? null : `sha512 integrity mismatch (got ${got.slice(0, 12)}… want ${want.slice(0, 12)}…)`;
+  }
+  if (dist.shasum) {
+    const got = bytesToHex(sha1(bytes));
+    return got === dist.shasum ? null : `shasum mismatch (got ${got.slice(0, 12)}… want ${dist.shasum.slice(0, 12)}…)`;
+  }
+  return null; // no hash advertised — nothing to verify against
+}
 
 /** One published version's manifest (the fields the installer needs). */
 export interface VersionManifest {
@@ -104,12 +125,21 @@ export class RegistryClient {
     return m;
   }
 
-  /** Download a version's tarball bytes (`dist.tarball`). */
+  /** Download a version's tarball bytes (`dist.tarball`), verified against the
+   *  packument's integrity/shasum. Retries once on a hash mismatch — a truncated
+   *  download is transient and a partial extract corrupts the install silently. */
   async tarball(manifest: VersionManifest): Promise<Uint8Array> {
     const url = manifest.dist?.tarball;
     if (!url) throw new Error(`npm: ${manifest.name}@${manifest.version} has no tarball`);
-    const res = await this.fetcher(url);
-    if (!res.ok) throw new Error(`npm: tarball ${url} returned ${res.status} ${res.statusText}`);
-    return new Uint8Array(await res.arrayBuffer());
+    let lastReason = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await this.fetcher(url);
+      if (!res.ok) throw new Error(`npm: tarball ${url} returned ${res.status} ${res.statusText}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const reason = manifest.dist ? checkTarballIntegrity(bytes, manifest.dist) : null;
+      if (!reason) return bytes;
+      lastReason = reason;
+    }
+    throw new Error(`npm: ${manifest.name}@${manifest.version} tarball ${lastReason} after retry — download corrupt`);
   }
 }

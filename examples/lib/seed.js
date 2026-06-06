@@ -4,7 +4,7 @@
 // This is the pattern real apps (and AI vibe-coding) should use: keep your
 // app's source in NORMAL files (server.js, index.html, main.js) and load them
 // into the runtime. You never embed source as escaped strings inside the host
-// page — so the nested-`<script>`/escaping gotchas simply don't exist.
+// page, so the nested-`<script>`/escaping gotchas simply don't exist.
 //
 //   const files = await loadFiles("./app/", { "/app/server.js": "server.js" });
 //   const fp = await FoundryNodeEngine.boot({ files });

@@ -3,68 +3,80 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — sqlite-wasm</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 18px; }
-      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 320px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
-      .stdout { color: #a8e6a3; } .stderr { color: #e68a8a; } .info { color: #7cf; } .dim { color: #567; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — sqlite (sql.js) demo</h1>
-    <p>Installs sql.js into the runtime, creates a SQLite DB inside the engine, and writes it to <code>/project/app.db</code>. Add rows below, then read them back from the same database file.</p>
-    <div id="status" style="margin:12px 0;color:#7cf">booting…</div>
-    <form id="form" style="display:flex;gap:8px;max-width:720px;margin-bottom:12px">
-      <input id="name" placeholder="enter a name" style="flex:1;padding:8px" />
-      <button type="submit">add row</button>
-      <button type="button" id="refresh">refresh</button>
-    </form>
-    <div id="rows" style="margin-bottom:16px"></div>
-    <div id="out"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
 
-      const el = document.getElementById("out");
-      const statusEl = document.getElementById("status");
-      const rowsEl = document.getElementById("rows");
-      const nameEl = document.getElementById("name");
-      const formEl = document.getElementById("form");
-      const refreshEl = document.getElementById("refresh");
-      const log = (t, cls = "stdout") => {
-        const s = document.createElement("span");
-        s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight;
-      };
+      const ui = mountShell({
+        title: "SQLite via WASM",
+        subtitle:
+          "Installs <code>sql.js</code> from npm, boots a SQLite database inside the engine, persists it to <code>/project/app.db</code> in the virtual FS, then lets you add rows and query them, all on-device, no backend required.",
+        tags: ["SQLite", "WASM", "sql.js", "npm install", "VFS persistence"],
+        layout: "console",
+      });
+      const log = ui.log;
+
+      // ── interactive panel (form + rows table) inserted above the console ─
+      const panel = document.createElement("div");
+      panel.className = "ff-panel";
+      panel.style.marginBottom = "14px";
+      panel.innerHTML = `
+        <div class="ff-panel-head">
+          <span class="lbl">interactive, add &amp; query rows</span>
+        </div>
+        <div style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+          <form id="ff-form" style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="ff-name"
+              placeholder="enter a name"
+              autocomplete="off"
+              style="flex:1;min-width:160px;padding:8px 12px;border-radius:8px;
+                     border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.06);
+                     color:var(--ink);font-family:var(--mono);font-size:13px;outline:none" />
+            <button type="submit" class="ff-btn primary">Add row</button>
+            <button type="button" id="ff-refresh" class="ff-btn">Refresh</button>
+          </form>
+          <div id="ff-rows" style="font-family:var(--mono);font-size:12.5px;color:var(--ink-dim);min-height:32px"></div>
+        </div>`;
+      // Insert the panel just before #out
+      ui.outEl.insertAdjacentElement("beforebegin", panel);
+
+      const rowsEl = panel.querySelector("#ff-rows");
+      const nameEl = panel.querySelector("#ff-name");
+      const formEl = panel.querySelector("#ff-form");
+      const refreshEl = panel.querySelector("#ff-refresh");
 
       const renderRows = (values) => {
-        rowsEl.innerHTML = "";
-        const list = document.createElement("ul");
-        list.style.cssText = "margin-left:18px;line-height:1.8";
-        if (!values.length) {
-          const li = document.createElement("li");
-          li.style.opacity = 0.7;
-          li.textContent = "no rows yet";
-          list.appendChild(li);
-        } else {
-          for (const [id, value] of values) {
-            const li = document.createElement("li");
-            li.textContent = `${id}: ${value}`;
-            list.appendChild(li);
-          }
+        if (!values || !values.length) {
+          rowsEl.innerHTML = `<span style="opacity:0.5">no rows yet</span>`;
+          return;
         }
-        rowsEl.appendChild(list);
+        // Render a small styled table in the console panel
+        const rows = values
+          .map(
+            ([id, name]) =>
+              `<tr>
+                <td style="padding:3px 14px 3px 0;color:var(--ink-faint)">${id}</td>
+                <td style="color:var(--teal)">${String(name).replace(/</g, "&lt;")}</td>
+               </tr>`,
+          )
+          .join("");
+        rowsEl.innerHTML = `<table style="border-collapse:collapse">
+          <thead><tr>
+            <th style="text-align:left;padding:3px 14px 6px 0;color:var(--ink-faint);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:1px">id</th>
+            <th style="text-align:left;padding:3px 0 6px;color:var(--ink-faint);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:1px">name</th>
+          </tr></thead>
+          <tbody>${rows}</tbody></table>`;
       };
 
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
       async function runSqliteRequest(fp, action, name = "") {
-        const nonce = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+        const nonce = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
         const respFile = `/project/sqlite-response-${nonce}.json`;
-        log(`sqlite request nonce=${nonce} -> ${respFile}`, 'dim');
+        log(`sqlite request nonce=${nonce} -> ${respFile}`, "dim");
         const script = `
           const fs = require('fs');
           const initSqlJs = require('sql.js');
@@ -100,28 +112,77 @@
         fp.fs.writeFileSync(scriptPath, script);
         fp.run(scriptPath);
         for (let i = 0; i < 800; i++) {
-          if (fp.fs.existsSync(respFile)) return JSON.parse(fp.fs.readFileSync(respFile, 'utf8'));
+          if (fp.fs.existsSync(respFile))
+            return JSON.parse(fp.fs.readFileSync(respFile, "utf8"));
           // every 200 iterations (~10s) surface the /project listing for debugging
-          if (i % 200 === 0) log('/project files: ' + (fp.fs.existsSync('/project') ? fp.fs.readdirSync('/project').join(', ') : '(no /project)'), 'dim');
+          if (i % 200 === 0)
+            log(
+              "/project files: " +
+                (fp.fs.existsSync("/project")
+                  ? fp.fs.readdirSync("/project").join(", ")
+                  : "(no /project)"),
+              "dim",
+            );
           await wait(50);
         }
-        throw new Error('timed out waiting for sqlite response');
+        throw new Error("timed out waiting for sqlite response");
       }
 
-      async function refreshRows() {
-        const resp = await runSqliteRequest(fp, 'list');
-        if (!resp.ok) throw new Error(resp.error || 'sqlite list failed');
+      let fp;
+
+      async function showList(action, name) {
+        const resp = await runSqliteRequest(fp, action, name);
+        if (!resp.ok) throw new Error(resp.error || `${action} failed`);
         renderRows(resp.rows?.[0]?.values ?? []);
-        statusEl.textContent = `${resp.action} ✓ /project/app.db → ${resp.dbSize} bytes`;
+        ui.setStatus(`${resp.action} ✓  /project/app.db → ${resp.dbSize} bytes`, "good");
+        log(
+          `${resp.action} → ${resp.rows?.[0]?.values?.length || 0} row(s), db=${resp.dbSize} bytes`,
+          "stdout",
+        );
+        return resp;
       }
+
+      formEl.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const trimmed = nameEl.value.trim();
+        if (!trimmed) return;
+        ui.setStatus("saving…");
+        try {
+          await showList("add", trimmed);
+          nameEl.value = "";
+        } catch (e) {
+          ui.setStatus("error: " + (e && e.message), "bad");
+          log("ERROR: " + (e && e.message), "stderr");
+        }
+      });
+
+      refreshEl.addEventListener("click", async () => {
+        ui.setStatus("refreshing…");
+        try {
+          await showList("list");
+        } catch (e) {
+          ui.setStatus("error: " + (e && e.message), "bad");
+          log("ERROR: " + (e && e.message), "stderr");
+        }
+      });
 
       try {
-        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — SAB unavailable. Run via `node examples/serve.js`.", "stderr");
+        if (!self.crossOriginIsolated) {
+          log(
+            "⚠ not cross-origin isolated, SAB unavailable. Run via `node examples/serve.js`.",
+            "stderr",
+          );
+        }
 
-        log("booting engine…", "info");
-        const fp = await FoundryNodeEngine.boot({
+        log("booting FoundryNodeEngine…", "info");
+        fp = await FoundryNodeEngine.boot({
           files: {
-            "/app/package.json": JSON.stringify({ name: "sqlite-demo", version: "1.0.0", private: true, dependencies: {} }),
+            "/app/package.json": JSON.stringify({
+              name: "sqlite-demo",
+              version: "1.0.0",
+              private: true,
+              dependencies: {},
+            }),
             "/app/main.js": `
               const fs = require('fs');
               const path = require('path');
@@ -138,7 +199,7 @@
                 console.log('rows:', JSON.stringify(res));
                 const data = db.export();
                 fs.writeFileSync('/project/app.db', Buffer.from(data));
-                console.log('wrote', path.resolve('/project/app.db'), '— size', data.length);
+                console.log('wrote', path.resolve('/project/app.db'), 'size', data.length, 'bytes');
               })().catch((err) => {
                 console.error('sqlite demo failed:', err && err.stack || err);
                 process.exitCode = 1;
@@ -151,51 +212,32 @@
         fp.on("output", (t) => log(t.replace(/\n$/, ""), "stdout"));
         fp.on("error", (t) => log(t.replace(/\n$/, ""), "stderr"));
 
+        log("", "dim");
         log("$ npm install sql.js", "info");
+        ui.setStatus("npm install sql.js…");
         const inst = await fp.install(["sql.js"]);
-        log(inst.stdout.trim() || `done (exit ${inst.exitCode})`, inst.exitCode === 0 ? "stdout" : "stderr");
-        if (inst.exitCode !== 0) throw new Error(inst.stderr || `npm install sql.js exited ${inst.exitCode}`);
+        log(
+          inst.stdout.trim() || `done (exit ${inst.exitCode})`,
+          inst.exitCode === 0 ? "stdout" : "stderr",
+        );
+        if (inst.exitCode !== 0)
+          throw new Error(inst.stderr || `npm install sql.js exited ${inst.exitCode}`);
 
-        const showList = async (action, name) => {
-          const resp = await runSqliteRequest(fp, action, name);
-          if (!resp.ok) throw new Error(resp.error || `${action} failed`);
-          renderRows(resp.rows?.[0]?.values ?? []);
-          statusEl.textContent = `${resp.action} ✓ /project/app.db → ${resp.dbSize} bytes`;
-          log(`${resp.action} → ${resp.rows?.[0]?.values?.length || 0} row(s), db=${resp.dbSize} bytes`, "stdout");
-          return resp;
-        };
+        log("", "dim");
+        log("running initial sqlite list…", "dim");
+        const initial = await showList("list");
 
-        formEl.addEventListener('submit', async (event) => {
-          event.preventDefault();
-          const trimmed = nameEl.value.trim();
-          if (!trimmed) return;
-          statusEl.textContent = 'saving…';
-          try {
-            await showList('add', trimmed);
-            nameEl.value = '';
-          } catch (e) {
-            statusEl.textContent = `error: ${e && e.message}`;
-            log('ERROR: ' + (e && e.message), 'stderr');
-          }
-        });
-        refreshEl.addEventListener('click', async () => {
-          statusEl.textContent = 'refreshing…';
-          try {
-            await showList('list');
-          } catch (e) {
-            statusEl.textContent = `error: ${e && e.message}`;
-            log('ERROR: ' + (e && e.message), 'stderr');
-          }
-        });
-
-        log("running initial sqlite load", "dim");
-        const initial = await showList('list');
-        log('\nfiles in /project:', 'info');
-        const list = fp.fs.readdirSync('/project');
-        log(list.join('  '), 'dim');
-        log('/project/app.db exists — ' + initial.dbSize + ' bytes', 'stdout');
+        log("", "dim");
+        log("files in /project:", "info");
+        const list = fp.fs.readdirSync("/project");
+        log("  " + list.join("  "), "dim");
+        log(
+          "/project/app.db exists, " + initial.dbSize + " bytes",
+          "stdout",
+        );
       } catch (e) {
-        log('ERROR: ' + (e && e.message), 'stderr');
+        log("ERROR: " + (e && e.message), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
     </script>

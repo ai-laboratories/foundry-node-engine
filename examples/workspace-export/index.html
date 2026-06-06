@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "Workspace export & snapshot",
+        eyebrow: "Foundry Node Engine · WebContainer-parity",
+        subtitle:
+          "The portable-workspace surface: <code>export</code> the whole virtual FS as a real <code>.zip</code> (or JSON), <code>snapshot</code> &rarr; mutate &rarr; <code>restore</code> in place, and <code>save</code> / <code>load</code> across reloads via IndexedDB. All on-device.",
+        tags: ["snapshot", "export .zip", "restore", "IndexedDB", "portable"],
+        layout: "console",
+      });
+      const log = ui.log;
+
+      // ── toolbar (buttons) above the console ────────────────────────────
+      const panel = document.createElement("div");
+      panel.className = "ff-panel";
+      panel.style.marginBottom = "14px";
+      panel.innerHTML = `
+        <div class="ff-panel-head"><span class="lbl">workspace actions</span></div>
+        <div style="padding:14px 16px;display:flex;gap:8px;flex-wrap:wrap">
+          <button id="b-zip"  class="ff-btn primary">⬇ Export .zip</button>
+          <button id="b-json" class="ff-btn">⬇ Export JSON</button>
+          <button id="b-snap" class="ff-btn">Snapshot → mutate → restore</button>
+          <button id="b-save" class="ff-btn">Save to IndexedDB</button>
+          <button id="b-load" class="ff-btn">Load from IndexedDB</button>
+        </div>`;
+      ui.outEl.insertAdjacentElement("beforebegin", panel);
+      const $ = (id) => panel.querySelector(id);
+
+      const SAVE_KEY = "workspace-export-demo";
+      const download = (name, bytes, type) => {
+        const blob = new Blob([bytes], { type });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      };
+      const tree = (fp, dir = "/app", indent = "") => {
+        for (const name of fp.fs.readdirSync(dir).sort()) {
+          const p = dir.replace(/\/$/, "") + "/" + name;
+          const isDir = fp.fs.statSync(p).isDirectory();
+          log(indent + (isDir ? "▸ " : "· ") + name, "dim");
+          if (isDir) tree(fp, p, indent + "  ");
+        }
+      };
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
+
+        ui.setStatus("booting runtime…");
+        const fp = await FoundryNodeEngine.boot({
+          files: {
+            "/app/package.json": JSON.stringify({ name: "my-workspace", version: "1.0.0", private: true }, null, 2),
+            "/app/README.md": "# my-workspace\n\nExported entirely from a browser tab.\n",
+            "/app/src/index.js": "export const hello = () => 'hi from the VFS';\n",
+            "/app/src/util.js": "export const add = (a, b) => a + b;\n",
+          },
+        });
+        log("workspace seeded — /app:", "info");
+        tree(fp);
+        ui.setStatus("ready ✓ — try the actions above", "good");
+
+        $("#b-zip").onclick = () => {
+          const bytes = fp.export({ format: "zip" });
+          download("workspace.zip", bytes, "application/zip");
+          log(`\nexport({format:'zip'}) → workspace.zip (${bytes.length} bytes) — downloaded`, "stdout");
+          ui.setStatus("exported workspace.zip ✓ (opens in any unzip tool)", "good");
+        };
+
+        $("#b-json").onclick = () => {
+          const json = fp.export({ format: "json" });
+          download("workspace.json", json, "application/json");
+          log(`\nexport({format:'json'}) → ${json.length} bytes of portable snapshot — downloaded`, "stdout");
+          ui.setStatus("exported workspace.json ✓", "good");
+        };
+
+        $("#b-snap").onclick = () => {
+          const snap = fp.snapshot();
+          log("\nsnapshot() taken.", "info");
+          fp.fs.writeFileSync("/app/README.md", "# DESTROYED\n");
+          fp.fs.writeFileSync("/app/oops.txt", "this should vanish on restore\n");
+          log("mutated: README.md overwritten, oops.txt added →", "stderr");
+          log("  README.md = " + JSON.stringify(fp.fs.readFileSync("/app/README.md", "utf8")), "stderr");
+          fp.restore(snap);
+          log("restore(snap) →", "stdout");
+          log("  README.md = " + JSON.stringify(fp.fs.readFileSync("/app/README.md", "utf8")), "stdout");
+          log("  oops.txt exists? " + fp.fs.existsSync("/app/oops.txt"), "stdout");
+          ui.setStatus("snapshot → mutate → restore round-trip ✓", "good");
+        };
+
+        $("#b-save").onclick = async () => {
+          await fp.save(SAVE_KEY);
+          log(`\nsave("${SAVE_KEY}") → persisted to IndexedDB (node_modules excluded)`, "stdout");
+          ui.setStatus("saved to IndexedDB ✓ (survives reload)", "good");
+        };
+
+        $("#b-load").onclick = async () => {
+          fp.fs.writeFileSync("/app/scratch.txt", "unsaved scratch\n");
+          log('\nwrote scratch.txt (not in the saved snapshot), then load("' + SAVE_KEY + '")…', "info");
+          const ok = await fp.load(SAVE_KEY);
+          if (!ok) { log("nothing saved under that key yet — click Save first", "stderr"); ui.setStatus("no saved snapshot — Save first", "bad"); return; }
+          log("loaded ✓  scratch.txt gone? " + !fp.fs.existsSync("/app/scratch.txt"), "stdout");
+          tree(fp);
+          ui.setStatus("loaded the saved workspace from IndexedDB ✓", "good");
+        };
+      } catch (e) {
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

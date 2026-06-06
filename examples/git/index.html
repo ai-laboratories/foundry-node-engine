@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "git, in the browser",
+        eyebrow: "Foundry Node Engine · clean-room git",
+        subtitle:
+          "A real <code>git</code> running entirely on the in-browser virtual filesystem: <code>init</code>, <code>add</code>, <code>commit</code>, <code>diff</code> and <code>log</code> over a real object store + packfiles. No backend, no WASM, no install.",
+        tags: ["git", "VFS", "object store", "packfiles", "diff / log"],
+        layout: "console",
+      });
+      const log = ui.log;
+
+      try {
+        if (!self.crossOriginIsolated) {
+          ui.setStatus("⚠ not cross-origin isolated, run via `node examples/serve.js`", "bad");
+        } else {
+          ui.setStatus("booting runtime…");
+        }
+
+        const fp = await FoundryNodeEngine.boot({
+          files: {
+            "/app/README.md": "# demo\n\nA repo committed entirely in your browser tab.\n",
+            "/app/index.js": "console.log('hello, v1');\n",
+          },
+        });
+        const sh = fp.getEngine().getShell();
+        const run = async (cmd) => {
+          log("$ " + cmd, "info");
+          const r = await sh.exec(cmd);
+          if (r.stdout) log(String(r.stdout).replace(/\n$/, ""), "stdout");
+          if (r.stderr) log(String(r.stderr).replace(/\n$/, ""), "stderr");
+          return r;
+        };
+
+        ui.setStatus("running a git workflow on the VFS…");
+        await run("git init");
+        await run('git config user.name "Vasile Alecu"');
+        await run('git config user.email "vasile@ai-labs.uk"');
+        await run("git add -A");
+        await run('git commit -m "initial commit"');
+        await run("git log --oneline");
+
+        log("\n— editing index.js on the VFS, then diffing the working tree —", "dim");
+        fp.fs.writeFileSync("/app/index.js", "console.log('hello, v2 — edited live');\n");
+        await run("git diff");
+        await run("git add -A");
+        await run('git commit -m "update index.js"');
+        await run("git log --oneline");
+        await run("git status");
+
+        ui.setStatus("done ✓ — a real git repo, built entirely on-device", "good");
+      } catch (e) {
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

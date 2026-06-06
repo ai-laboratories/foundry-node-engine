@@ -3,55 +3,103 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — custom commands</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 16px; }
-      #out { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 260px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
-      .stdout { color: #a8e6a3; } .info { color: #7cf; } .dim { color: #567; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — custom shell commands</h1>
-    <p>Register your own shell command, then use it like a built-in — including in pipes and with redirects.</p>
-    <div id="out"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
-      const el = document.getElementById("out");
-      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "Custom Shell Commands",
+        subtitle:
+          "Register your own commands and inject them straight into the runtime shell, " +
+          "they compose with built-ins via pipes, redirects, and <code>shell.exec()</code> just like native commands.",
+        tags: ["shell", "CLI", "registerCommand", "pipes", "VFS redirect"],
+        layout: "console",
+        note: "<b>How it works:</b> <code>shell.registerCommand(name, handler)</code> adds a command that receives <code>(argv)</code> and returns <code>{ stdout, stderr, exitCode }</code>. The shell treats it identically to a built-in.",
+      });
+
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — run via `node examples/serve.js`.", "info");
+        if (!self.crossOriginIsolated) {
+          ui.setStatus("not cross-origin isolated, run via `node examples/serve.js`", "bad");
+          log("⚠ not cross-origin isolated, SharedArrayBuffer unavailable. Run via `node examples/serve.js`.", "stderr");
+        } else {
+          ui.setStatus("booting runtime…");
+        }
+
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot();
         const shell = fp.getEngine().getShell();
+        log("booted ✓, registering custom commands\n", "info");
 
-        // Register a custom command. Handlers get (argv, ctx) and return
-        // { stdout, stderr, exitCode } (or a Promise of it).
+        // ── Command 1: greet ─────────────────────────────────────────────
         shell.registerCommand("greet", (args) => ({
-          stdout: "Hello, " + (args[0] || "world") + "! (from a custom command)\n",
+          stdout: `Hello, ${args[0] || "world"}!  (registered via shell.registerCommand)\n`,
           stderr: "",
           exitCode: 0,
         }));
+
+        // ── Command 2: repeat ────────────────────────────────────────────
         shell.registerCommand("repeat", (args) => ({
           stdout: (args[1] || "").repeat(Number(args[0]) || 1) + "\n",
           stderr: "",
           exitCode: 0,
         }));
 
-        const run = async (line) => { log("$ " + line, "info"); const r = await shell.exec(line); log(r.stdout.replace(/\n$/, ""), "stdout"); };
+        // ── Command 3: json-keys, parse stdin JSON, list keys ───────────
+        shell.registerCommand("json-keys", (args) => {
+          try {
+            const obj = JSON.parse(args[0] || "{}");
+            return { stdout: Object.keys(obj).join(", ") + "\n", stderr: "", exitCode: 0 };
+          } catch (e) {
+            return { stdout: "", stderr: "json-keys: invalid JSON\n", exitCode: 1 };
+          }
+        });
 
-        await run("greet Foundry");
-        await run("repeat 3 ab-");
-        log("\n— custom commands compose with built-ins —", "dim");
-        await run("greet Foundry | wc -c");                // pipe into a builtin (count bytes)
-        await run("greet world > /hello.txt");             // redirect to the VFS
-        await run("cat /hello.txt | wc -w");               // read it back + count words
+        // ── Command 4: upper-case ────────────────────────────────────────
+        shell.registerCommand("upper-case", (args) => ({
+          stdout: args.join(" ").toUpperCase() + "\n",
+          stderr: "",
+          exitCode: 0,
+        }));
+
+        const run = async (line) => {
+          log("$ " + line, "dim");
+          const r = await shell.exec(line);
+          if (r.stdout) log(r.stdout.replace(/\n$/, ""), "stdout");
+          if (r.stderr) log(r.stderr.replace(/\n$/, ""), "stderr");
+        };
+
+        log("── basic invocations ─────────────────────────────────────────", "info");
+        await run("greet FlowFoundry");
+        await run("repeat 5 ·· ");
+        await run('upper-case distributed intelligence automation');
+
+        log("\n── piped into built-ins ──────────────────────────────────────", "info");
+        await run("greet FlowFoundry | wc -c");           // count bytes via builtin
+        await run("repeat 4 abc- | wc -w");               // count words
+
+        log("\n── redirect to VFS, read back ────────────────────────────────", "info");
+        await run("greet world > /app/hello.txt");
+        await run("cat /app/hello.txt");
+        await run("cat /app/hello.txt | wc -w");
+
+        log("\n── json-keys (custom command + JSON arg) ─────────────────────", "info");
+        // Single-quote the JSON so the shell keeps the inner double quotes
+        // literal — unquoted, the shell would strip them and json-keys would
+        // receive invalid JSON (just like a real POSIX shell).
+        await run(`json-keys '{"engine":"FoundryNodeEngine","product":"FlowFoundry","year":2026}'`);
+
+        log("\n── chained pipeline ──────────────────────────────────────────", "info");
+        await run("greet pipeline | upper-case");
+
+        ui.setStatus("all commands executed ✓", "good");
       } catch (e) {
-        log("ERROR: " + (e && e.message), "info");
+        log("ERROR: " + (e && e.message), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
     </script>

@@ -1,9 +1,9 @@
-// framework-harness — shared driver for the framework dev-server examples.
+// framework-harness, shared driver for the framework dev-server examples.
 // ========================================================================
 // react / vue / shadcn (+ nuxt long-pole) all follow the same flow: boot FNE,
 // npm-install the framework into the in-tab VFS, then SPAWN the dev server in a
-// worker (`fp.spawn('node', [entry])`) so it runs on its own thread — never
-// blocking the page — exactly like NodePod's `pod.spawn('npm',['run','dev'])`.
+// worker (`fp.spawn('node', [entry])`) so it runs on its own thread, never
+// blocking the page.
 // The worker announces its `listen(port)` across the thread boundary (P14d
 // cross-thread server bridge); FNE mirrors it into the main registry, fires
 // `server-ready`, and the SW proxy previews it. This helper centralises that flow
@@ -35,15 +35,15 @@ configureBrowserTransform({ wasmUrl: "/vendor/esbuild.wasm" });
 // time the iframe previews, a fresh SW answers 503 ("runtime not connected").
 // We handle this on three triggers, each (re)posting a FRESH port to the current
 // controller (the worker whose `fetch` handler actually serves the iframe):
-//   1. now — the initial bind;
-//   2. `controllerchange` — the controlling worker was swapped;
-//   3. `fp:need-bind` — the restarted SW asks for a port because it has none.
+//   1. now, the initial bind;
+//   2. `controllerchange`, the controlling worker was swapped;
+//   3. `fp:need-bind`, the restarted SW asks for a port because it has none.
 // `wire(port)` builds the page-side onmessage handler that demuxes ws:*/HTTP.
 async function bindRuntimeToServiceWorker(wire) {
   await navigator.serviceWorker.ready; // a worker is activating/active by now
   const bind = () => {
     const sw = navigator.serviceWorker.controller;
-    if (!sw) return; // not controlled yet — controllerchange will fire and rebind
+    if (!sw) return; // not controlled yet, controllerchange will fire and rebind
     const channel = new MessageChannel();
     channel.port1.onmessage = wire(channel.port1);
     sw.postMessage({ type: "fp:bind" }, [channel.port2]);
@@ -68,16 +68,26 @@ const makeLog = (el) => makeBatchedLog(el);
  * @param {number} cfg.port        port the dev server is expected to listen on
  * @param {{ file: string, content: (rev: number) => string }} [cfg.hmr]
  *        optional: adds an "Edit source live" button that rewrites `file` in the
- *        VFS (host-side) to test HMR — the change should hot-swap into the iframe.
+ *        VFS (host-side) to test HMR, the change should hot-swap into the iframe.
  */
 export async function runFramework(cfg) {
   const logEl = document.getElementById("log");
   const preview = document.getElementById("preview");
   const log = makeLog(logEl);
-  const setStatus = (t) => (document.getElementById("status").textContent = t);
+  const setStatus = (t) => {
+    const el = document.getElementById("status");
+    el.textContent = t;
+    const wrap = el.closest(".ff-status");
+    if (wrap) {
+      const bad = /ERROR|failed|didn't|did not/.test(t);
+      const good = /✅|WORKING|LISTENING/.test(t) && !bad;
+      wrap.classList.toggle("is-good", good);
+      wrap.classList.toggle("is-bad", bad);
+    }
+  };
 
   try {
-    if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+    if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
     if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
 
     setStatus("booting FoundryNodeEngine…");
@@ -91,7 +101,7 @@ export async function runFramework(cfg) {
     });
 
     // Main-engine stdout/stderr (npm install etc.). MUST attach an 'error'
-    // listener — the SDK maps stderr to 'error', which throws if unhandled.
+    // listener, the SDK maps stderr to 'error', which throws if unhandled.
     fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
     fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
     // P14d WebContainer-parity events, surfaced live so the examples actually
@@ -183,20 +193,20 @@ export async function runFramework(cfg) {
 
     // Install on the main engine (writes node_modules into the shared VFS the
     // spawned worker reads over the SAB bridge).
-    setStatus(`npm install ${cfg.install.join(" ")} … (real install — can take a while)`);
+    setStatus(`npm install ${cfg.install.join(" ")} … (real install, can take a while)`);
     log(`$ npm install ${cfg.install.join(" ")}`, "info");
     const inst = await fp.install(cfg.install);
     if (inst.exitCode !== 0) {
       log("✗ install failed:", "stderr");
       log(String(inst.stderr).slice(0, 1500), "stderr");
-      setStatus("STATUS: install failed (see log) — this framework's deps don't install yet");
+      setStatus("STATUS: install failed (see log), this framework's deps don't install yet");
       return;
     }
     log("✓ install complete", "stdout");
 
     // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge), bound
     // to the CONTROLLING service worker (rebinding a fresh port if it changes).
-    // The proxy reads the MAIN registry — which is where P14d mirrors the
+    // The proxy reads the MAIN registry, which is where P14d mirrors the
     // worker-hosted dev server, so previews resolve across the thread boundary.
     const proxyBridge = createProxyBridge(proxyForRegistry(fp.getEngine().getServerRegistry()));
     const wsBridge = createWsBridge(fp.getEngine().getWsModule());
@@ -213,10 +223,10 @@ export async function runFramework(cfg) {
     // server-ready fires when a worker `listen(port)` is mirrored into the main
     // registry (P14d). A dev server may open MORE than one http server (e.g. Vite's
     // HMR ws rides its own http+upgrade server), so wait for the APP's port (cfg.port)
-    // specifically — previewing the HMR port would load a 426 "Upgrade Required".
+    // specifically, previewing the HMR port would load a 426 "Upgrade Required".
     const serverReady = new Promise((resolve) => fp.on("server-ready", (port) => port === cfg.port && resolve(port)));
 
-    // The spawned worker needs its own esbuild-wasm — a worker realm has no import
+    // The spawned worker needs its own esbuild-wasm, a worker realm has no import
     // map, so pass ABSOLUTE asset URLs in the env; engine-worker points the
     // transformer at them (Vite's config bundle / dep optimize / JSX transform).
     const origin = location.origin;
@@ -231,7 +241,7 @@ export async function runFramework(cfg) {
     };
 
     setStatus("spawning the dev server (own worker thread)…");
-    log(`$ node ${cfg.entry}   (spawned in a worker — off the main thread)`, "info");
+    log(`$ node ${cfg.entry}   (spawned in a worker, off the main thread)`, "info");
     const proc = fp.spawn("node", [cfg.entry], { env });
     proc.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
     proc.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
@@ -242,9 +252,12 @@ export async function runFramework(cfg) {
     const port = await Promise.race([serverReady, timeout]);
 
     if (!timedOut && port) {
-      log(`✓ dev server LISTENING on :${port} — previewing`, "stdout");
-      setStatus(`✅ WORKING — dev server on :${port} (in a worker thread)`);
-      document.getElementById("preview").src = previewUrl(port, "/");
+      log(`✓ dev server LISTENING on :${port}, previewing`, "stdout");
+      setStatus(`✅ WORKING, dev server on :${port} (in a worker thread)`);
+      const pUrl = previewUrl(port, "/");
+      document.getElementById("preview").src = pUrl;
+      const addrEl = document.getElementById("ff-addr");
+      if (addrEl) addrEl.textContent = pUrl;
 
       // HMR proof: a button that rewrites a source file IN THE VFS from the host.
       // The main-thread volume's change feed is forwarded to the worker (P14e), so
@@ -252,12 +265,17 @@ export async function runFramework(cfg) {
       // If the iframe hot-swaps WITHOUT a reload (and component state survives), it's
       // genuine HMR. `cfg.hmr.content(rev)` returns the new file text per click.
       // A small toolbar that EXERCISES the P14d WebContainer-parity API in-browser.
-      const bar = document.createElement("div");
-      bar.style.cssText = "margin:10px 0;display:flex;gap:8px;flex-wrap:wrap";
-      const mkBtn = (label) => {
+      // Use the shell's toolbar slot (#ff-toolbar) if present; else create one.
+      const bar = document.getElementById("ff-toolbar") || (() => {
+        const d = document.createElement("div");
+        d.className = "ff-toolbar";
+        document.getElementById("status").after(d);
+        return d;
+      })();
+      const mkBtn = (label, primary) => {
         const b = document.createElement("button");
         b.textContent = label;
-        b.style.cssText = "padding:8px 14px;background:#2a2a4a;color:#dfe;border:1px solid #5a3;border-radius:6px;cursor:pointer;font-family:inherit;font-size:12.5px";
+        b.className = "ff-btn" + (primary ? " primary" : "");
         bar.appendChild(b);
         return b;
       };
@@ -270,15 +288,15 @@ export async function runFramework(cfg) {
         mkBtn("✎ Edit source live (HMR)").onclick = () => {
           rev++;
           fp.fs.writeFileSync(cfg.hmr.file, cfg.hmr.content(rev));
-          log(`✎ host wrote ${cfg.hmr.file} (edit #${rev}) — watch the iframe hot-swap (no reload; any counter survives = HMR)`, "info");
+          log(`✎ host wrote ${cfg.hmr.file} (edit #${rev}), watch the iframe hot-swap (no reload; any counter survives = HMR)`, "info");
         };
       }
-      // P14d `reloadPreview` — re-navigate the iframe through the engine.
-      mkBtn("⟳ Reload preview").onclick = () => {
+      // P14d `reloadPreview`, re-navigate the iframe through the engine.
+      mkBtn("⟳ Reload preview", true).onclick = () => {
         fp.reloadPreview(document.getElementById("preview"));
         log("↻ fp.reloadPreview(iframe)", "info");
       };
-      // P14d `export({format:'zip'})` — download the workspace as a real .zip.
+      // P14d `export({format:'zip'})`, download the workspace as a real .zip.
       mkBtn("⬇ Export workspace .zip").onclick = () => {
         const zip = fp.export({ format: "zip" });
         const url = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
@@ -289,10 +307,9 @@ export async function runFramework(cfg) {
         URL.revokeObjectURL(url);
         log(`⬇ fp.export({format:'zip'}) → ${zip.length} bytes downloaded`, "stdout");
       };
-      document.getElementById("status").after(bar);
     } else {
-      log(`✗ dev server did not reach server-ready within ~120s — see the boot output above`, "stderr");
-      setStatus("STATUS: installed, but the dev server didn't boot (see log) — current known edge");
+      log(`✗ dev server did not reach server-ready within ~120s, see the boot output above`, "stderr");
+      setStatus("STATUS: installed, but the dev server didn't boot (see log), current known edge");
     }
   } catch (e) {
     log("ERROR: " + (e && (e.stack || e.message) || e), "stderr");

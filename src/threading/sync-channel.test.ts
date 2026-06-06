@@ -26,7 +26,8 @@ const { parentPort, workerData } = require("node:worker_threads");
 const ctrl = new Int32Array(workerData.control);
 const dec = new TextDecoder();
 const enc = new TextEncoder();
-const REQ = 0, RES = 1, LEN = 2, STATUS = 3;
+const REQ = 0, RES = 1, LEN = 2, STATUS = 3, HASH = 4, ECHO = 5;
+const fnv1a = (b) => { let h = 0x811c9dc5; for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 0x01000193); } return h | 0; };
 let lastReq = 0;
 function view() { return new Uint8Array(workerData.data); }
 parentPort.postMessage("ready");
@@ -43,7 +44,9 @@ parentPort.postMessage("ready");
     if (out.length > workerData.data.byteLength) workerData.data.grow(out.length);
     view().set(out);
     Atomics.store(ctrl, LEN, out.length);
+    Atomics.store(ctrl, HASH, fnv1a(out));
     Atomics.store(ctrl, STATUS, status);
+    Atomics.store(ctrl, ECHO, lastReq);
     Atomics.add(ctrl, RES, 1);
     Atomics.notify(ctrl, RES);
   }
@@ -75,6 +78,35 @@ describe("sync-channel (real worker)", () => {
       expect(decodeText(c.request(encodeText("bc")))).toBe("BC");
       expect(decodeText(c.request(encodeText("def")))).toBe("DEF");
     });
+  });
+
+  it("throws on a corrupt response (hash mismatch) instead of returning bad bytes", async () => {
+    // A worker that lies about its payload's hash → the controller must detect it.
+    const src = `
+      const { parentPort, workerData } = require("node:worker_threads");
+      const ctrl = new Int32Array(workerData.control);
+      const enc = new TextEncoder();
+      let lastReq = 0;
+      parentPort.postMessage("ready");
+      (async () => { for (;;) {
+        while (Atomics.load(ctrl, 0) === lastReq) Atomics.wait(ctrl, 0, lastReq);
+        lastReq = Atomics.load(ctrl, 0);
+        const out = enc.encode("tampered");
+        new Uint8Array(workerData.data).set(out);
+        Atomics.store(ctrl, 2, out.length);
+        Atomics.store(ctrl, 4, 12345);  // deliberately WRONG hash
+        Atomics.store(ctrl, 3, 0);
+        Atomics.store(ctrl, 5, lastReq); // correct echo, so the HASH check is what fires
+        Atomics.add(ctrl, 1, 1); Atomics.notify(ctrl, 1);
+      } })();`;
+    const handle = createSyncChannel(64, 1 << 20);
+    const worker = new Worker(src, { eval: true, workerData: handle });
+    await new Promise<void>((res) => worker.once("message", () => res()));
+    try {
+      expect(() => new SyncChannelController(handle).request(encodeText("x"))).toThrow(/corrupt response/);
+    } finally {
+      await worker.terminate();
+    }
   });
 
   it("grows the data buffer for large payloads", async () => {

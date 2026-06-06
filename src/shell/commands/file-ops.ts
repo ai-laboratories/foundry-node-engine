@@ -272,7 +272,151 @@ const realpath: CommandHandler = (args, ctx) => {
   return { stdout: out, stderr, exitCode: code };
 };
 
+// Human-readable byte size (1.0K / 2.3M / …), coreutils `-h` style.
+function humanSize(n: number): string {
+  if (n < 1024) return `${n}`;
+  const units = ["K", "M", "G", "T"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)}${units[i]}`;
+}
+
+const stat: CommandHandler = (args, ctx) => {
+  const { positionals } = parseArgs(args);
+  if (positionals.length === 0) return fail("usage: stat FILE...\n", 1);
+  let out = "";
+  let stderr = "";
+  let code = 0;
+  for (const f of positionals) {
+    const abs = ctx.resolve(f);
+    if (!ctx.vol.existsSync(abs)) {
+      stderr += `stat: cannot stat '${f}': No such file or directory\n`;
+      code = 1;
+      continue;
+    }
+    const st = ctx.vol.statSync(abs);
+    const type = st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symbolic link" : "regular file";
+    out += `  File: ${f}\n  Size: ${st.size}\tType: ${type}\n  Mode: 0${(st.mode & 0o7777).toString(8)}\n`;
+  }
+  return { stdout: out, stderr, exitCode: code };
+};
+
+// Recursively sum file sizes under a path (the bytes the VFS holds).
+function sizeOf(ctx: Parameters<CommandHandler>[1], abs: string): number {
+  const st = ctx.vol.statSync(abs);
+  if (!st.isDirectory()) return st.size;
+  let total = 0;
+  for (const name of ctx.vol.readdirSync(abs)) total += sizeOf(ctx, `${abs}/${name}`);
+  return total;
+}
+
+const du: CommandHandler = (args, ctx) => {
+  const { flags, positionals } = parseArgs(args);
+  const human = flags.has("h");
+  const targets = positionals.length ? positionals : ["."];
+  const fmt = (n: number) => (human ? humanSize(n) : String(n));
+  let out = "";
+  let stderr = "";
+  let code = 0;
+  for (const t of targets) {
+    const abs = ctx.resolve(t);
+    if (!ctx.vol.existsSync(abs)) {
+      stderr += `du: cannot access '${t}': No such file or directory\n`;
+      code = 1;
+      continue;
+    }
+    out += `${fmt(sizeOf(ctx, abs))}\t${t}\n`;
+  }
+  return { stdout: out, stderr, exitCode: code };
+};
+
+const truncate: CommandHandler = (args, ctx) => {
+  const { options, positionals } = parseArgs(args, ["s"]);
+  const sizeStr = options.get("s");
+  if (sizeStr == null || positionals.length === 0) return fail("usage: truncate -s SIZE FILE...\n", 1);
+  const size = parseInt(sizeStr, 10);
+  if (Number.isNaN(size) || size < 0) return fail(`truncate: invalid size: '${sizeStr}'\n`, 1);
+  for (const f of positionals) {
+    const abs = ctx.resolve(f);
+    const cur = ctx.vol.existsSync(abs) ? ctx.vol.readFileSync(abs) : new Uint8Array(0);
+    const next = new Uint8Array(size); // zero-extends, or cuts to `size`
+    next.set(cur.subarray(0, size));
+    ctx.vol.writeFileSync(abs, next);
+  }
+  return ok();
+};
+
+const cmp: CommandHandler = (args, ctx) => {
+  const { positionals } = parseArgs(args);
+  if (positionals.length < 2) return fail("usage: cmp FILE1 FILE2\n", 2);
+  const [a, b] = positionals;
+  const absA = ctx.resolve(a);
+  const absB = ctx.resolve(b);
+  if (!ctx.vol.existsSync(absA)) return fail(`cmp: ${a}: No such file or directory\n`, 2);
+  if (!ctx.vol.existsSync(absB)) return fail(`cmp: ${b}: No such file or directory\n`, 2);
+  const da = ctx.vol.readFileSync(absA);
+  const db = ctx.vol.readFileSync(absB);
+  const n = Math.min(da.length, db.length);
+  for (let i = 0; i < n; i++) {
+    if (da[i] !== db[i]) return { stdout: "", stderr: `${a} ${b} differ: byte ${i + 1}\n`, exitCode: 1 };
+  }
+  if (da.length !== db.length) return { stdout: "", stderr: `cmp: EOF on ${da.length < db.length ? a : b}\n`, exitCode: 1 };
+  return ok(); // identical
+};
+
+const tee: CommandHandler = (args, ctx) => {
+  const { flags, positionals } = parseArgs(args);
+  const append = flags.has("a");
+  const data = ctx.stdin;
+  let stderr = "";
+  let code = 0;
+  for (const f of positionals) {
+    const abs = ctx.resolve(f);
+    try {
+      const prev = append && ctx.vol.existsSync(abs) ? dec(ctx.vol.readFileSync(abs)) : "";
+      ctx.vol.writeFileSync(abs, prev + data);
+    } catch (e) {
+      stderr += `tee: ${f}: ${(e as Error).message}\n`;
+      code = 1;
+    }
+  }
+  return { stdout: data, stderr, exitCode: code }; // also passes stdin through
+};
+
+const tree: CommandHandler = (args, ctx) => {
+  const { positionals } = parseArgs(args);
+  const display = positionals[0] ?? ".";
+  const root = ctx.resolve(display);
+  if (!ctx.vol.existsSync(root)) return fail(`tree: ${display}: No such file or directory\n`, 1);
+  let dirs = 0;
+  let files = 0;
+  let out = display + "\n";
+  const walk = (abs: string, prefix: string) => {
+    const names = ctx.vol.readdirSync(abs).filter((n) => !n.startsWith(".")).sort();
+    names.forEach((name, i) => {
+      const last = i === names.length - 1;
+      const childAbs = `${abs}/${name}`;
+      const isDir = ctx.vol.statSync(childAbs).isDirectory();
+      out += `${prefix}${last ? "└── " : "├── "}${name}\n`;
+      if (isDir) {
+        dirs++;
+        walk(childAbs, prefix + (last ? "    " : "│   "));
+      } else {
+        files++;
+      }
+    });
+  };
+  if (ctx.vol.statSync(root).isDirectory()) walk(root, "");
+  out += `\n${dirs} ${dirs === 1 ? "directory" : "directories"}, ${files} ${files === 1 ? "file" : "files"}\n`;
+  return ok(out);
+};
+
 /** The file-ops command table. */
 export const FILE_OPS: Record<string, CommandHandler> = {
   ls, cat, touch, mkdir, rmdir, rm, cp, mv, ln, chmod, realpath,
+  stat, du, truncate, cmp, tee, tree,
 };

@@ -3,68 +3,85 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — shadcn + Tailwind (Vite) dev server</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 10px; }
-      .note { background: #1a1530; border: 1px solid #5a3; border-left: 3px solid #fc6; border-radius: 6px; padding: 10px 12px; font-size: 12.5px; color: #fd9; margin-bottom: 12px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 8px; min-height: 18px; }
-      #log { background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 12px; max-height: 200px; overflow: auto; font-size: 12px; line-height: 1.55; margin-bottom: 12px; white-space: pre-wrap; }
-      #log .info { color: #7cf; } #log .stdout { color: #a8e6a3; } #log .stderr { color: #e68a8a; }
-      iframe { width: 100%; height: 380px; border: 1px solid #283; border-radius: 8px; background: #fff; }
-    </style>
     <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
   </head>
   <body>
-    <h1>FoundryNodeEngine — shadcn/ui + Tailwind v3 + Vite dev server</h1>
-    <p>Installs Vite 7 + React 19 + <b>Tailwind v3</b> + a <b>shadcn Button</b> (Radix Slot + class-variance-authority) in-tab, runs the dev server in a worker, and previews it. Proves Tailwind's PostCSS pipeline + the Radix/CVA component stack run through the engine.</p>
-    <div class="note">⚠ <b>STATUS-SURFACING HARNESS.</b> Real dev-server boot in a worker thread; the log records install + boot output + the current edge. Working = the styled shadcn buttons render in the frame.</div>
-    <div id="status">starting…</div>
-    <div id="log"></div>
-    <iframe id="preview" title="preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
+      import { mountShell } from "../lib/shell.js";
       import { runFramework } from "../lib/framework-harness.js";
       import { loadFiles } from "../lib/seed.js";
-      const files = await loadFiles("./app/", {
-        "/app/package.json": "package.json",
-        "/app/vite.config.js": "vite.config.js",
-        "/app/postcss.config.js": "postcss.config.js",
-        "/app/tailwind.config.js": "tailwind.config.js",
-        "/app/index.html": "index.html",
-        "/app/src/index.css": "src/index.css",
-        "/app/src/main.jsx": "src/main.jsx",
-        "/app/src/App.jsx": "src/App.jsx",
-        "/app/src/lib/utils.js": "src/lib/utils.js",
-        "/app/src/components/ui/button.jsx": "src/components/ui/button.jsx",
-        "/app/dev.js": "dev.js",
+
+      mountShell({
+        title: "shadcn/ui + Tailwind",
+        eyebrow: "Foundry Node Engine · framework dev server",
+        subtitle:
+          "Installs Vite 7 + React 19 + <code>tailwindcss@^4</code> + the real shadcn/ui stack (a dozen <code>@radix-ui</code> primitives + class-variance-authority) in-tab, then compiles a full component gallery, buttons, cards, dialog, dropdown, tabs, table, forms and more, live in the iframe. shadcn's design-token theming and Tailwind 4's PostCSS pipeline run entirely on-device.",
+        tags: ["npm install", "Vite 7", "React 19", "Tailwind v4", "shadcn/ui", "Radix UI", "CVA", "20 components", "design tokens", "HMR"],
+        layout: "preview",
+        previewHeight: 560,
+        addr: "http://localhost:5173/ · in-tab preview",
+        note: "<b>Live shadcn/ui gallery, fully on-device.</b> When the dev server boots, a complete component kit renders in the frame, themed by shadcn's CSS variables. Then try <b>✎ Edit source live (HMR)</b>, <b>⟳ Reload preview</b>, and <b>⬇ Export workspace .zip</b>.",
       });
-      // HMR test: each click rewrites /app/src/App.jsx (host-side) — the heading
+
+      // Seed the whole shadcn project: config + design tokens + the component
+      // library + the showcase app. Tailwind scans /app/src/**, so every ui/*.jsx
+      // must be present in the VFS before the dev server boots.
+      const ui = (n) => [`/app/src/components/ui/${n}`, `src/components/ui/${n}`];
+      const files = await loadFiles("./app/", Object.fromEntries([
+        ["/app/package.json", "package.json"],
+        ["/app/vite.config.js", "vite.config.js"],
+        ["/app/postcss.config.js", "postcss.config.js"],
+        ["/app/tailwind.config.js", "tailwind.config.js"],
+        ["/app/index.html", "index.html"],
+        ["/app/src/index.css", "src/index.css"],
+        ["/app/src/main.jsx", "src/main.jsx"],
+        ["/app/src/App.jsx", "src/App.jsx"],
+        ["/app/src/lib/utils.js", "src/lib/utils.js"],
+        ["/app/dev.js", "dev.js"],
+        ui("button.jsx"), ui("card.jsx"), ui("badge.jsx"), ui("alert.jsx"),
+        ui("input.jsx"), ui("textarea.jsx"), ui("label.jsx"), ui("separator.jsx"),
+        ui("skeleton.jsx"), ui("table.jsx"), ui("avatar.jsx"), ui("progress.jsx"),
+        ui("switch.jsx"), ui("checkbox.jsx"), ui("slider.jsx"), ui("tooltip.jsx"),
+        ui("tabs.jsx"), ui("accordion.jsx"), ui("dialog.jsx"), ui("dropdown-menu.jsx"),
+      ]));
+
+      // HMR test: each click rewrites /app/src/App.jsx (host-side); the heading
       // changes live and the counter state survives = HMR (not a reload).
       const appSource = (rev) =>
         'import { useState } from "react";\n' +
         'import { Button } from "./components/ui/button.jsx";\n' +
+        'import { Badge } from "./components/ui/badge.jsx";\n' +
+        'import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "./components/ui/card.jsx";\n' +
         "export default function App() {\n" +
         "  const [n, setN] = useState(0);\n" +
         "  return (\n" +
-        '    <div className="p-6 font-mono">\n' +
-        '      <h2 className="text-xl font-bold text-slate-900">HMR edit #' + rev + " 🔥 live from the host</h2>\n" +
-        '      <div className="mt-4 flex gap-3">\n' +
-        "        <Button onClick={() => setN(n + 1)}>count is {n}</Button>\n" +
-        '        <Button variant="outline" onClick={() => setN(0)}>reset</Button>\n' +
-        "      </div>\n" +
-        '      <p className="mt-4 text-sm text-slate-500">Heading changed with no reload. Count surviving = HMR. Buttons are shadcn + Tailwind.</p>\n' +
+        '    <div className="min-h-screen grid place-items-center p-6">\n' +
+        '      <Card className="w-full max-w-md">\n' +
+        "        <CardHeader>\n" +
+        '          <div className="flex items-center justify-between"><CardTitle>HMR edit #' + rev + ' 🔥</CardTitle><Badge variant="accent">live</Badge></div>\n' +
+        "          <CardDescription>Heading changed with no reload. Count surviving = HMR (react-refresh).</CardDescription>\n" +
+        "        </CardHeader>\n" +
+        '        <CardContent className="flex gap-3">\n' +
+        "          <Button onClick={() => setN(n + 1)}>count is {n}</Button>\n" +
+        '          <Button variant="outline" onClick={() => setN(0)}>reset</Button>\n' +
+        "        </CardContent>\n" +
+        "      </Card>\n" +
         "    </div>\n" +
         "  );\n" +
         "}\n";
+
       runFramework({
         install: [
           "vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19",
-          "tailwindcss@^3", "postcss", "autoprefixer",
-          "@radix-ui/react-slot", "class-variance-authority", "clsx", "tailwind-merge",
+          "tailwindcss@^4", "@tailwindcss/postcss@^4", "@tailwindcss/oxide-wasm32-wasi@^4", "postcss",
+          "class-variance-authority", "clsx", "tailwind-merge",
+          // The real Radix UI primitive set the shadcn/ui components are built on.
+          "@radix-ui/react-slot", "@radix-ui/react-accordion", "@radix-ui/react-avatar",
+          "@radix-ui/react-checkbox", "@radix-ui/react-dialog", "@radix-ui/react-dropdown-menu",
+          "@radix-ui/react-label", "@radix-ui/react-progress", "@radix-ui/react-separator",
+          "@radix-ui/react-slider", "@radix-ui/react-switch", "@radix-ui/react-tabs",
+          "@radix-ui/react-tooltip",
         ],
         files,
         entry: "/app/dev.js",

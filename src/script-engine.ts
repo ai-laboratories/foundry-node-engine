@@ -20,7 +20,7 @@
  */
 
 import { MemoryVolume } from "./memory-volume";
-import { isEsModule, esmToCjs, prepareReplCode, topLevelDeclaredNames } from "./syntax-transforms";
+import { isEsModule, esmToCjs, convertDynamicImports, prepareReplCode, topLevelDeclaredNames } from "./syntax-transforms";
 import { stripUnreachableSourceMap } from "./helpers/source-map";
 import { transformSync, needsTransform, loaderForFile } from "./transformer";
 import { getCoreModule, hasCoreModule } from "./polyfills/registry";
@@ -38,6 +38,7 @@ import { createHttps } from "./polyfills/https";
 import { createNet } from "./polyfills/net";
 import { createWs, type FoundryWs } from "./polyfills/ws";
 import { createEsbuild } from "./polyfills/esbuild";
+import { createRollup } from "./polyfills/rollup";
 import { createChildProcess, type FoundryChildProcess } from "./polyfills/child_process";
 import { createWorkerThreads } from "./polyfills/worker_threads";
 import { Shell } from "./shell/shell";
@@ -181,6 +182,25 @@ export class ScriptEngine {
       // esbuild's own worker) so a spawned process boot (Vite) doesn't read
       // activeHandles===0 and exit mid-build. See engine-worker's idle watcher.
       { ref: () => this.process._ref(), unref: () => this.process._unref() }),
+    );
+    // rollup (PER-ENGINE, like esbuild): @rollup/browser has no fs, so wrap the
+    // bundle to persist `write()` outputs to THIS volume — else Vite/Nitro's build
+    // throws "Cannot access the file system (via fs.mkdir)". Overrides the global
+    // `rollup` core module (engineModules is checked first in require()).
+    this.engineModules.set(
+      "rollup",
+      createRollup(
+        vol,
+        () => this.process.cwd(),
+        (spec, fromDir) => {
+          try {
+            return this.resolve(spec, fromDir);
+          } catch {
+            return null;
+          }
+        },
+        { ref: () => this.process._ref(), unref: () => this.process._unref() },
+      ),
     );
     // worker_threads (P14): a real `Worker` runs a VFS module over this volume —
     // the primitive napi-rs v3 addons need. The worker side (parentPort/
@@ -370,7 +390,7 @@ export class ScriptEngine {
 
   /** Resolve a specifier (from `fromDir`) to an absolute VFS path or a core
    *  builtin marker `core:<name>`. Throws MODULE_NOT_FOUND otherwise. */
-  resolve(specifier: string, fromDir = this.process.cwd ? (this.process.cwd as () => string)() : "/"): string {
+  resolve(specifier: string, fromDir = this.process.cwd ? (this.process.cwd as () => string)() : "/", requireCond = false): string {
     // `file://` URL specifiers (Node's `import(pathToFileURL(x).href)` — Vite
     // dynamically imports its bundled temp config via a file URL). Decode to the
     // absolute VFS path (drop the scheme + any `?query`/`#hash`) and resolve it.
@@ -396,7 +416,7 @@ export class ScriptEngine {
       if (hit) return hit;
       throw this.notFound(specifier);
     }
-    const hit = this.resolveNodeModules(specifier, fromDir);
+    const hit = this.resolveNodeModules(specifier, fromDir, requireCond);
     if (hit) return hit;
     throw this.notFound(specifier);
   }
@@ -440,23 +460,45 @@ export class ScriptEngine {
         const pkgJsonPath = posixPath.join(pkgDir, "package.json");
         if (subpath === ".") {
           const hit = this.resolveAsDirectory(pkgDir, requireCond);
-          if (hit) return hit;
+          if (hit) return this.canonicalPkgFile(pkgDir, pkgName, subpath, hit);
         } else if (this.vol.existsSync(pkgJsonPath)) {
           const pkg = JSON.parse(this.vol.readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
           const mapped = this.resolveExportsField(pkg, "./" + subpath, requireCond);
           const candidate = mapped ? posixPath.join(pkgDir, mapped) : posixPath.join(pkgDir, subpath);
           const hit = this.resolveAsFile(candidate) ?? this.resolveAsDirectory(candidate);
-          if (hit) return hit;
+          if (hit) return this.canonicalPkgFile(pkgDir, pkgName, subpath, hit, (pkg.version as string) ?? "");
         } else {
           const candidate = posixPath.join(pkgDir, subpath);
           const hit = this.resolveAsFile(candidate) ?? this.resolveAsDirectory(candidate);
-          if (hit) return hit;
+          if (hit) return this.canonicalPkgFile(pkgDir, pkgName, subpath, hit);
         }
       }
       const parent = posixPath.dirname(dir);
       if (parent === dir) return null; // reached root
       dir = parent;
     }
+  }
+
+  // Unify multiple on-disk COPIES of the same package@version to ONE module
+  // instance. Nitro's build copies deps into `.output/server/node_modules`, so a
+  // server import of `vue` can resolve to a different file than `/app/node_modules/vue`
+  // — two `@vue/runtime-core` instances with mismatched module-private state
+  // (appContext/propsCache), which crashes Vue SSR ("normalizePropsOptions"). The
+  // FIRST resolved file for a given name@version+subpath wins; later copies reuse it.
+  private pkgCanon = new Map<string, string>();
+  private canonicalPkgFile(pkgDir: string, pkgName: string, subpath: string, file: string, knownVersion?: string): string {
+    let version = knownVersion;
+    if (version === undefined) {
+      try { version = (JSON.parse(this.vol.readFileSync(posixPath.join(pkgDir, "package.json"), "utf8")) as { version?: string }).version ?? ""; } catch { version = ""; }
+    }
+    if (!version) return file; // unversioned → can't safely unify
+    const key = `${pkgName}@${version}::${subpath}`;
+    const existing = this.pkgCanon.get(key);
+    if (existing) {
+      try { if (this.vol.existsSync(existing)) return existing; } catch { /* fall through */ }
+    }
+    this.pkgCanon.set(key, file);
+    return file;
   }
 
   // Resolve a `#`-prefixed package-internal import against the nearest owning
@@ -506,18 +548,30 @@ export class ScriptEngine {
   // first target, or null if no `exports` map / no match.
   private resolveExportsField(pkg: Record<string, unknown>, subpath: string, requireCond = false): string | null {
     if (!pkg.exports) return null;
-    try {
-      // Default is the `import`/browser condition (a native package like
-      // `@node-rs/argon2-wasm32-wasi` exposes its loadable WASM build there, not
-      // under `require` which points at a `.node` binding FNE can't load). The
-      // CJS `require.resolve` PATH passes `requireCond` so a package's resolved
-      // *path* matches Node's CJS resolver (e.g. rollup → dist/rollup.js), which
-      // version-probing tools (Vite's `resolveDependencyVersion`) depend on.
-      const out = resolveExports(pkg as never, subpath, { browser: true, require: requireCond, conditions: ["default"] });
-      return out && out.length > 0 ? out[0].replace(/^\.\//, "") : null;
-    } catch {
-      return null;
-    }
+    // Default is the `import`/browser condition (a native package like
+    // `@node-rs/argon2-wasm32-wasi` exposes its loadable WASM build there, not
+    // under `require` which points at a `.node` binding FNE can't load). The CJS
+    // `require.resolve` PATH passes `requireCond` so a package's resolved *path*
+    // matches Node's CJS resolver (e.g. rollup → dist/rollup.js), which
+    // version-probing tools (Vite's `resolveDependencyVersion`) depend on.
+    const tryCond = (require: boolean): string | null => {
+      try {
+        const out = resolveExports(pkg as never, subpath, { browser: true, require, conditions: ["default"] });
+        return out && out.length > 0 ? out[0].replace(/^\.\//, "") : null;
+      } catch {
+        return null;
+      }
+    };
+    if (!requireCond) return tryCond(false); // an `import` → just the import condition
+    // A CJS `require()` matches the `require` condition (Node semantics) — so
+    // `require('@colordx/core/plugins/hwb')` gets the `.cjs` whose `module.exports`
+    // IS the plugin, not the `.mjs` whose export is `{ default: fn }`. BUT if the
+    // `require` build is an unloadable native `.node` binding, prefer the loadable
+    // `import` build (wasm/esm) — and if there's no `require` condition at all,
+    // fall back to `import` too (require-of-ESM, e.g. nitropack/kit).
+    const req = tryCond(true);
+    if (req && !/\.node($|\?)/.test(req)) return req;
+    return tryCond(false) ?? req;
   }
 
   private notFound(specifier: string): Error {
@@ -529,14 +583,18 @@ export class ScriptEngine {
   // ===== Loading + execution ==============================================
 
   // The `require` function handed to a module, bound to the module's directory.
-  private makeRequire(fromDir: string): ((id: string) => unknown) & { resolve: (id: string) => string; cache: Map<string, ModuleRecord> } {
+  private makeRequire(fromDir: string, requireCond = true): ((id: string) => unknown) & { resolve: (id: string) => string; cache: Map<string, ModuleRecord> } {
     const require = (id: string): unknown => {
       // Engine-specific modules (process/fs/chokidar/…) bound to this volume —
       // checked before the shared registry. `node:` prefix is normalised.
       const norm = id.startsWith("node:") ? id.slice(5) : id;
       if (this.engineModules.has(norm)) return this.engineModules.get(norm);
       if (hasCoreModule(id)) return getCoreModule(id);
-      const resolved = this.resolve(id, fromDir);
+      // A CJS `require()` matches the `require` export condition (Node semantics);
+      // the ESM-import shim (`__fp_require`) passes requireCond=false → `import`
+      // condition. This is why `require('@colordx/core/plugins/hwb')` must get the
+      // package's `.cjs` (module.exports = fn), not its `.mjs` ({default: fn}).
+      const resolved = this.resolve(id, fromDir, requireCond);
       if (resolved.startsWith("core:")) return getCoreModule(resolved.slice(5));
       return this.loadModule(resolved);
     };
@@ -576,6 +634,7 @@ export class ScriptEngine {
 
     let code = needsTransform(filename) ? transformSync(raw, { loader: loaderForFile(filename), sourcefile: filename, format: "cjs" }).code : raw;
     if (isEsModule(code)) code = esmToCjs(code);
+    else code = convertDynamicImports(code); // CJS can still use dynamic import() — route it to the engine loader
 
     this.execModule(code, record);
     record.loaded = true;
@@ -605,7 +664,9 @@ export class ScriptEngine {
       ["__dirname", dir],
       ["process", this.process],
       ["__import_meta", importMeta],
-      ["__fp_require", require],
+      // ESM imports (static + dynamic, emitted by esmToCjs as __fp_require) match
+      // the `import` condition; the CJS `require` above matches `require`.
+      ["__fp_require", this.makeRequire(dir, /* requireCond */ false)],
       ...[...this.globals.entries()],
     ];
     const params = candidates.filter(([name]) => !shadowed.has(name));
@@ -621,6 +682,7 @@ export class ScriptEngine {
     const record: ModuleRecord = { id: filename, filename, exports: {}, loaded: false };
     let out = needsTransform(filename) ? transformSync(code, { loader: loaderForFile(filename), sourcefile: filename, format: "cjs" }).code : code;
     if (isEsModule(out)) out = esmToCjs(out);
+    else out = convertDynamicImports(out); // CJS dynamic import() → engine loader
     this.execModule(out, record);
     return record.exports;
   }

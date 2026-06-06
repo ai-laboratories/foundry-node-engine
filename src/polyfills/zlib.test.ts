@@ -53,6 +53,28 @@ describe("Transform streams", () => {
     const back = await collect(zlib.createGunzip(), compressed);
     expect(new TextDecoder().decode(back)).toBe(text);
   });
+
+  it("exposes codec CLASSES that subclasses can extend (crc32-stream pattern)", async () => {
+    expect(typeof zlib.DeflateRaw).toBe("function");
+    // Mirror crc32-stream: extend DeflateRaw, hook _transform, call super.
+    let seen = 0;
+    class CountingDeflateRaw extends zlib.DeflateRaw {
+      _transform(chunk: unknown, enc: unknown, cb: (e?: Error | null, d?: unknown) => void): void {
+        if (chunk) seen += (chunk as Uint8Array).length;
+        super._transform(chunk, enc, cb);
+      }
+    }
+    const input = new TextEncoder().encode(text);
+    const out = await new Promise<Uint8Array>((resolve) => {
+      const parts: Uint8Array[] = [];
+      const s = new CountingDeflateRaw();
+      s.on("data", (c) => parts.push(c as Uint8Array));
+      s.on("end", () => { const o = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let i = 0; for (const p of parts) (o.set(p, i), (i += p.length)); resolve(o); });
+      s.end(input);
+    });
+    expect(seen).toBe(input.length);                       // the override ran
+    expect(zlib.inflateRawSync(out).toString("utf8")).toBe(text); // super produced valid raw-deflate
+  });
 });
 
 describe("brotli", () => {

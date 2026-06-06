@@ -1,4 +1,4 @@
-// Static file server for the built dist/ — a normal source file.
+// Static file server for the built dist/, a normal source file.
 const http = require("http");
 const fs = require("fs");
 const path = require("path");

@@ -30,6 +30,7 @@ export class TerminalSession {
   private sink: ((data: string) => void) | null = null;
   private exitCb: (() => void) | null = null;
   private line = "";
+  private pos = 0; // insertion cursor within `line` (0…line.length)
   private history: string[];
   private histIdx: number; // points one past the end (the live line) when idle
   private running = false;
@@ -73,7 +74,8 @@ export class TerminalSession {
     for (const ch of splitKeys(data)) this.key(ch);
   }
 
-  // Handle one logical key (a char or an escape sequence).
+  // Handle one logical key (a char or an escape sequence). The line keeps an
+  // insertion cursor (`pos`), so ←/→, Home/End, Delete and mid-line typing work.
   private key(ch: string): void {
     switch (ch) {
       case "\r":
@@ -81,31 +83,134 @@ export class TerminalSession {
         this.emit(CRLF);
         void this.run(this.line);
         this.line = "";
+        this.pos = 0;
         return;
-      case "\x7f":
-      case "\b":
-        if (this.line.length > 0) {
-          this.line = this.line.slice(0, -1);
-          this.emit("\b \b"); // erase the glyph on screen
-        }
+      case "\x7f": // Backspace (DEL — what most terminals send)
+      case "\b": // Ctrl-H / \x08 (same byte, U+0008)
+        this.backspace();
+        return;
+      case "\x1b[3~": // Delete (forward)
+      case "\x04": // Ctrl-D (forward-delete; acts only when the line isn't empty)
+        if (this.pos < this.line.length) this.deleteForward();
         return;
       case "\x03": // Ctrl-C — abandon the current line
         this.emit("^C" + CRLF + this.prompt);
         this.line = "";
+        this.pos = 0;
         this.histIdx = this.history.length;
         return;
-      case "\x1b[A": // ↑
+      case "\x1b[A": // ↑ history
+      case "\x1bOA":
         this.recall(-1);
         return;
-      case "\x1b[B": // ↓
+      case "\x1b[B": // ↓ history
+      case "\x1bOB":
         this.recall(1);
         return;
-      default:
-        if (ch >= " ") {
-          this.line += ch;
-          this.emit(ch); // echo
+      case "\x1b[D": // ← left
+      case "\x1bOD":
+      case "\x02": // Ctrl-B
+        this.moveLeft();
+        return;
+      case "\x1b[C": // → right
+      case "\x1bOC":
+      case "\x06": // Ctrl-F
+        this.moveRight();
+        return;
+      case "\x1b[H": // Home
+      case "\x1bOH":
+      case "\x1b[1~":
+      case "\x01": // Ctrl-A
+        this.moveTo(0);
+        return;
+      case "\x1b[F": // End
+      case "\x1bOF":
+      case "\x1b[4~":
+      case "\x05": // Ctrl-E
+        this.moveTo(this.line.length);
+        return;
+      case "\x0b": // Ctrl-K — kill from the cursor to end of line
+        if (this.pos < this.line.length) {
+          this.line = this.line.slice(0, this.pos);
+          this.emit("\x1b[K");
         }
+        return;
+      case "\x15": // Ctrl-U — kill from start of line to the cursor
+        if (this.pos > 0) {
+          this.line = this.line.slice(this.pos);
+          this.pos = 0;
+          this.redraw();
+        }
+        return;
+      case "\x17": // Ctrl-W — delete the word before the cursor
+        this.deleteWord();
+        return;
+      default:
+        if (ch.length === 1 && ch >= " " && ch !== "\x7f") this.insert(ch);
     }
+  }
+
+  // Insert a character at the cursor (fast path when appending at the end).
+  private insert(ch: string): void {
+    const tail = this.line.slice(this.pos);
+    this.line = this.line.slice(0, this.pos) + ch + tail;
+    this.pos++;
+    this.emit(tail.length === 0 ? ch : ch + tail + `\x1b[${tail.length}D`);
+  }
+
+  // Delete the character before the cursor.
+  private backspace(): void {
+    if (this.pos === 0) return;
+    const tail = this.line.slice(this.pos);
+    this.line = this.line.slice(0, this.pos - 1) + tail;
+    this.pos--;
+    this.emit(tail.length === 0 ? "\b \b" : "\b" + tail + " " + `\x1b[${tail.length + 1}D`);
+  }
+
+  // Delete the character at the cursor (forward delete).
+  private deleteForward(): void {
+    const tail = this.line.slice(this.pos + 1);
+    this.line = this.line.slice(0, this.pos) + tail;
+    this.emit(tail + " " + `\x1b[${tail.length + 1}D`);
+  }
+
+  // Delete the whitespace-delimited word before the cursor (Ctrl-W).
+  private deleteWord(): void {
+    if (this.pos === 0) return;
+    let start = this.pos;
+    while (start > 0 && this.line[start - 1] === " ") start--; // skip spaces
+    while (start > 0 && this.line[start - 1] !== " ") start--; // skip the word
+    this.line = this.line.slice(0, start) + this.line.slice(this.pos);
+    this.pos = start;
+    this.redraw();
+  }
+
+  private moveLeft(): void {
+    if (this.pos > 0) {
+      this.pos--;
+      this.emit("\x1b[D");
+    }
+  }
+
+  private moveRight(): void {
+    if (this.pos < this.line.length) {
+      this.pos++;
+      this.emit("\x1b[C");
+    }
+  }
+
+  // Jump the cursor to an absolute column within the line (Home/End).
+  private moveTo(target: number): void {
+    if (target < this.pos) this.emit(`\x1b[${this.pos - target}D`);
+    else if (target > this.pos) this.emit(`\x1b[${target - this.pos}C`);
+    this.pos = target;
+  }
+
+  // Repaint the whole line (after a kill / word-delete) + restore the cursor.
+  private redraw(): void {
+    this.emit("\r\x1b[K" + this.prompt + this.line);
+    const back = this.line.length - this.pos;
+    if (back > 0) this.emit(`\x1b[${back}D`);
   }
 
   // Replace the visible line with a history entry (↑/↓).
@@ -117,6 +222,7 @@ export class TerminalSession {
     // Erase the current line, then redraw the prompt + recalled text.
     this.emit("\r\x1b[K" + this.prompt + recalled);
     this.line = recalled;
+    this.pos = recalled.length;
   }
 
   // Run a completed command line through the shell, then redraw the prompt.
@@ -161,15 +267,22 @@ export class TerminalSession {
   }
 }
 
-// Split a chunk into logical keys, keeping CSI escape sequences (↑/↓) intact.
+// Split a chunk into logical keys, keeping ANSI escape sequences intact: CSI
+// (`ESC [ … final`) and SS3 (`ESC O final`) — so arrows, Home/End and Delete
+// (e.g. `ESC [ 3 ~`) each arrive as a single key rather than loose characters.
 function splitKeys(data: string): string[] {
   const keys: string[] = [];
-  for (let i = 0; i < data.length; i++) {
-    if (data[i] === "\x1b" && data[i + 1] === "[" && i + 2 < data.length) {
-      keys.push(data.slice(i, i + 3));
-      i += 2;
+  let i = 0;
+  while (i < data.length) {
+    if (data[i] === "\x1b" && (data[i + 1] === "[" || data[i + 1] === "O")) {
+      let j = i + 2;
+      while (j < data.length && /[0-9;]/.test(data[j])) j++; // parameter bytes
+      if (j < data.length) j++; // the final byte (a letter or `~`)
+      keys.push(data.slice(i, j));
+      i = j;
     } else {
       keys.push(data[i]);
+      i++;
     }
   }
   return keys;

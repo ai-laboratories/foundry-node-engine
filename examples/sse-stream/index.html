@@ -3,35 +3,45 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — SSE streaming</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 14px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; }
-      iframe { width: 100%; height: 440px; border: 1px solid #283; border-radius: 8px; background: #0a0d14; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — Server-Sent Events (P14a streaming)</h1>
-    <p>A Node SSE server (<code>app/server.js</code>) runs in this tab and writes one event per second, never closing the response. The service worker streams each <code>res.write()</code> straight to the iframe's <code>EventSource</code> — proof the HTTP body streams instead of buffering until <code>res.end()</code>.</p>
-    <div id="status">starting…</div>
-    <iframe id="preview" title="preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
-      const status = (t) => (document.getElementById("status").textContent = t);
+
+      const ui = mountShell({
+        title: "SSE Streaming",
+        eyebrow: "Foundry Node Engine · Server-Sent Events",
+        subtitle:
+          "A Node SSE server runs in this tab and writes one event per second, never calling <code>res.end()</code>. " +
+          "The service worker streams each <code>res.write()</code> straight to the iframe's <code>EventSource</code>, " +
+          "proof that HTTP bodies stream instead of buffering (P14a).",
+        tags: ["SSE", "streaming", "P14a", "EventSource"],
+        layout: "preview",
+        previewHeight: 480,
+        addr: "http://localhost:3000/ · in-tab preview",
+        note: "Requires Cross-Origin Isolation, run via <b>node examples/serve.js</b>.",
+      });
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
         if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
 
+        ui.setStatus("loading app files…");
+        log("loading app files from ./app/…", "info");
+
         const files = await loadFiles("./app/", { "/app/server.js": "server.js", "/app/client.js": "client.js" });
+
+        ui.setStatus("booting FoundryNodeEngine…");
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
+
+        ui.setStatus("binding service worker…");
+        log("binding service worker proxy (streaming)…", "info");
 
         // Forward the service worker's requests through this runtime's proxy. The
         // bridge streams the reply back as head → chunk* → end (P14a), so the SW
@@ -40,10 +50,14 @@
         await bindRuntimeToServiceWorker(fp);
 
         fp.run("/app/server.js");
-        status("SSE server on :" + fp.port() + " — events should appear once per second below");
-        document.getElementById("preview").src = previewUrl(3000, "/");
+        const pUrl = previewUrl(3000, "/");
+        ui.setStatus("✅ SSE server live on :" + fp.port() + ", events streaming once per second", "good");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        log("✓ SSE server running, each event appears live in the iframe below", "stdout");
       } catch (e) {
-        status("ERROR: " + (e && e.message));
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
     </script>

@@ -52,6 +52,19 @@ interface RegistryHooks {
   onClose?: (port: number) => void;
 }
 
+/** Normalize the many `server.listen(...)` signatures Node accepts to `{ port, cb }`.
+ *  Handles `listen(port[,host][,backlog][,cb])`, `listen(options[,cb])` (options =
+ *  `{ port, host, ... }` — Nitro/listhen use this), and `listen(cb)`. Without this
+ *  an options object becomes the "port", surfacing as a `:[object Object]` listen. */
+export function normalizeListenArgs(port: unknown, rest: unknown[]): { port: number; cb?: () => void } {
+  let cb = rest.find((a) => typeof a === "function") as (() => void) | undefined;
+  let p: unknown = port;
+  if (typeof p === "function") { cb = p as () => void; p = 0; } // listen(cb)
+  if (p && typeof p === "object") p = (p as { port?: unknown }).port ?? 0; // listen(options[,cb])
+  const n = typeof p === "number" ? p : Number(p);
+  return { port: Number.isFinite(n) ? n : 0, cb };
+}
+
 export class ServerRegistry {
   private http = new Map<number, DispatchableServer>();
   private sockets = new Map<number, SocketServer>();

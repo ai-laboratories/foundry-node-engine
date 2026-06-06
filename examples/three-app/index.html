@@ -3,31 +3,31 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — three.js</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 14px; }
-      #status { font-size: 12.5px; color: #7cf; margin-bottom: 10px; min-height: 18px; }
-      iframe { width: 100%; height: 460px; border: 1px solid #283; border-radius: 8px; background: #000; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — three.js, live</h1>
-    <p>Loads a small app (<code>app/server.js</code> + <code>app/main.js</code>), installs <code>three</code> from npm into the in-browser FS, and renders it live in the iframe — real GPU, no backend. <b>Drag to orbit, scroll to zoom.</b> (Needs network + a Chromium browser.)</p>
-    <div id="status">starting…</div>
-    <iframe id="preview" title="three.js preview"></iframe>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
-      const status = (t) => (document.getElementById("status").textContent = t);
+
+      const ui = mountShell({
+        title: "three.js, live",
+        eyebrow: "Foundry Node Engine · GPU preview",
+        subtitle:
+          "Loads a small app, installs <code>three</code> from npm into the in-browser FS, serves it, and renders it live on the GPU in the frame, real WebGL, no backend. <b>Drag to orbit, scroll to zoom.</b>",
+        tags: ["npm install", "three.js", "WebGL", "live preview"],
+        layout: "preview",
+        previewDark: true,
+        previewHeight: 480,
+        addr: "http://localhost:5173/ · WebGL preview",
+        note: "Needs network access (for the npm install) and a Chromium-based browser for the WebGL preview.",
+      });
+      const log = ui.log;
 
       try {
-        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated — run via `node examples/serve.js`");
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
 
         // Load the app from real files (no embedded source, no escaping).
         const files = await loadFiles("./app/", {
@@ -35,20 +35,30 @@
           "/app/server.js": "server.js",
           "/app/main.js": "main.js",
         });
+        ui.setStatus("booting runtime…");
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
+        fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
-        status("npm install three …");
+        ui.setStatus("npm install three …");
+        log("$ npm install three", "info");
         const inst = await fp.install(["three"]);
         if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
+        log("✓ install complete", "stdout");
 
         await bindRuntimeToServiceWorker(fp);
 
         fp.run("/app/server.js");
         const ver = JSON.parse(fp.fs.readFileSync("/app/node_modules/three/package.json", "utf8")).version;
-        status("three@" + ver + " installed — rendering live on :" + fp.port());
-        document.getElementById("preview").src = previewUrl(5173, "/");
+        const pUrl = previewUrl(5173, "/");
+        ui.setStatus("✅ three@" + ver + ", rendering live on :" + fp.port(), "good");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        log("✓ rendering three@" + ver + " live, drag to orbit, scroll to zoom", "stdout");
       } catch (e) {
-        status("ERROR: " + (e && e.message));
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
     </script>

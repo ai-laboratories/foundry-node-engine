@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "napi-rs native addon (argon2)",
+        eyebrow: "Foundry Node Engine · Rust → WASM addon",
+        subtitle:
+          "Installs the real <code>@node-rs/argon2</code> (a Rust crate compiled to a napi-rs <code>wasm32-wasi</code> addon) from npm, then hashes and verifies a password with <code>hashSync</code> / <code>verifySync</code>, running genuine native crypto in the tab via emnapi + WASI.",
+        tags: ["napi-rs", "wasm32-wasi", "emnapi", "argon2id", "native addon"],
+        layout: "console",
+      });
+      const log = ui.log;
+
+      const DEMO = `// the real published wasm32-wasi build of the @node-rs/argon2 crate
+const argon2 = require('@node-rs/argon2-wasm32-wasi/argon2.wasi.cjs');
+
+const password = 'correct horse battery staple';
+const hash = argon2.hashSync(password);
+console.log('argon2id hash:');
+console.log('  ' + hash);
+console.log('verify (correct password): ' + argon2.verifySync(hash, password));
+console.log('verify (wrong password):   ' + argon2.verifySync(hash, 'hunter2'));
+console.log('DONE');
+`;
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
+
+        ui.setStatus("booting runtime…");
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({
+          files: { "/app/demo.cjs": DEMO, "/app/package.json": JSON.stringify({ name: "argon2-demo", private: true }) },
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+          workerThreadFactory: () => createInlineWorker(engineWorkerSrc),
+        });
+        fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        log("$ npm install @node-rs/argon2-wasm32-wasi", "info");
+        log("(pulls the napi-rs WASM runtime stack: @napi-rs/wasm-runtime, @emnapi/*, @tybys/wasm-util, tslib)", "dim");
+        ui.setStatus("npm install @node-rs/argon2-wasm32-wasi… (real install)");
+        const inst = await fp.install(["@node-rs/argon2-wasm32-wasi"]);
+        if (inst.exitCode !== 0) {
+          log("✗ install failed:\n" + inst.stderr, "stderr");
+          throw new Error("npm install failed (see log above)");
+        }
+        log("✓ install complete", "stdout");
+
+        log("\n" + DEMO, "info");
+        log("$ node demo.cjs   (loads the wasm addon + hashes in a worker)\n", "info");
+        ui.setStatus("hashing with argon2id in a worker…");
+
+        const proc = fp.spawn("node", ["/app/demo.cjs"]);
+        proc.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        proc.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        const code = await proc.completion;
+        if (code === 0) ui.setStatus("done ✓ — real native crypto (argon2id) via WASM", "good");
+        else ui.setStatus("exited with code " + code, "bad");
+      } catch (e) {
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

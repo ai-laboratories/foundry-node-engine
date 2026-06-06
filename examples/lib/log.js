@@ -1,7 +1,7 @@
 // Batched on-page logger for high-volume narration (e.g. FP_WORKER_TRACE, which
 // emits one line per VFS op during a dev-server boot).
 //
-// Each line is its OWN <div> — full fidelity, never compacted — but all the lines
+// Each line is its OWN <div>, full fidelity, never compacted, but all the lines
 // that arrive within one animation frame are built into a single DocumentFragment
 // and inserted in ONE DOM operation. That's one reflow per frame instead of one
 // per line, so thousands of trace lines don't thrash layout or starve the main

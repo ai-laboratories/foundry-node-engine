@@ -3,63 +3,112 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FoundryNodeEngine — snapshot & persistence</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: ui-monospace, monospace; background: #10131a; color: #dfe; padding: 24px; }
-      h1 { font-size: 18px; color: #fff; }
-      p { font-size: 13px; color: #8aa; margin: 6px 0 14px; }
-      button { font: inherit; background: #1d2740; color: #cfe; border: 1px solid #2a3a5a; border-radius: 6px; padding: 7px 12px; cursor: pointer; margin-right: 8px; }
-      button:hover { background: #26365a; }
-      #out { margin-top: 14px; background: #0a0d14; border: 1px solid #283; border-radius: 8px; padding: 16px; min-height: 240px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; }
-      .info { color: #7cf; } .stdout { color: #a8e6a3; } .stderr { color: #e68a8a; } .dim { color: #567; }
-    </style>
   </head>
   <body>
-    <h1>FoundryNodeEngine — snapshot &amp; persistence</h1>
-    <p>The workspace is saved to IndexedDB. Each <b>reload</b> restores it and appends a visit — so the log grows across page loads. Use the buttons to wipe or snapshot manually.</p>
-    <div>
-      <button id="reset">Wipe persisted workspace</button>
-      <button id="save">Save snapshot now</button>
-    </div>
-    <div id="out"></div>
-
     <script src="../lib/debug.js"></script>
     <script type="module">
       import { FoundryNodeEngine } from "/dist/browser.js";
-      const el = document.getElementById("out");
-      const log = (t, cls = "stdout") => { const s = document.createElement("span"); s.className = cls; s.textContent = t + "\n"; el.appendChild(s); el.scrollTop = el.scrollHeight; };
+      import { mountShell } from "../lib/shell.js";
+
+      const ui = mountShell({
+        title: "Snapshot &amp; Persistence",
+        subtitle:
+          "Write files into the virtual FS, snapshot the workspace to <code>IndexedDB</code>, " +
+          "then restore it on the next boot, the log keeps growing across page reloads with zero backend.",
+        tags: ["snapshot", "persistence", "IndexedDB", "VFS", "save/restore"],
+        layout: "console",
+        note: "<b>How it works:</b> <code>fp.save(key)</code> serialises the entire virtual FS into IndexedDB. " +
+              "<code>fp.load(key)</code> on the next boot merges it back, giving you durable storage with no server. " +
+              "Reload the page to see the visit counter grow.",
+      });
+
+      const log = ui.log;
+
+      // ── toolbar buttons (rendered above the console by ff-status, so we
+      //    append them to the app element right after mounting) ────────────
+      const toolbar = document.createElement("div");
+      toolbar.className = "ff-toolbar";
+      toolbar.style.marginTop = "6px";
+      toolbar.innerHTML = `
+        <button id="btn-save"  class="ff-btn">Save snapshot now</button>
+        <button id="btn-reset" class="ff-btn" style="border-color:rgba(251,113,133,0.5);">Wipe persisted workspace</button>
+      `;
+      // Insert toolbar before the #out console
+      const outEl = document.getElementById("out") || ui.outEl;
+      ui.app.insertBefore(toolbar, ui.outEl);
+
       const KEY = "demo-workspace";
 
       try {
-        if (!self.crossOriginIsolated) log("⚠ not cross-origin isolated — run via `node examples/serve.js`.", "stderr");
+        if (!self.crossOriginIsolated) {
+          ui.setStatus("not cross-origin isolated, run via `node examples/serve.js`", "bad");
+          log("⚠ not cross-origin isolated, SharedArrayBuffer unavailable. Run via `node examples/serve.js`.", "stderr");
+        } else {
+          ui.setStatus("booting runtime…");
+        }
 
-        // Boot empty; the snapshot store defaults to IndexedDB in the browser.
+        log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ files: { "/app/.keep": "" } });
+        log("booted ✓", "info");
 
-        const restored = await fp.load(KEY);              // restore from IndexedDB if present
-        log(restored ? "restored workspace from IndexedDB ✓" : "no saved workspace yet — starting fresh", "info");
+        // ── restore ──────────────────────────────────────────────────────
+        ui.setStatus("checking IndexedDB for saved workspace…");
+        const restored = await fp.load(KEY);
+        if (restored) {
+          log("restored workspace from IndexedDB ✓", "info");
+        } else {
+          log("no saved workspace, starting fresh", "dim");
+        }
 
-        const path = "/app/visits.log";
-        const prev = fp.fs.existsSync(path) ? fp.fs.readFileSync(path, "utf8") : "";
-        const n = prev.split("\n").filter(Boolean).length + 1;
-        const line = `visit #${n} at ${new Date().toLocaleTimeString()}`;
-        fp.fs.writeFileSync(path, prev + line + "\n");
+        // ── visits log ───────────────────────────────────────────────────
+        const visitPath = "/app/visits.log";
+        const prev = fp.fs.existsSync(visitPath) ? fp.fs.readFileSync(visitPath, "utf8") : "";
+        const visitN = prev.split("\n").filter(Boolean).length + 1;
+        const visitLine = `visit #${visitN}  at  ${new Date().toLocaleString()}`;
+        fp.fs.writeFileSync(visitPath, prev + visitLine + "\n");
 
-        await fp.save(KEY);                               // persist back to IndexedDB
-        log("appended + saved: " + line, "dim");
-        log("\n--- /app/visits.log (persists across reloads) ---", "info");
-        log(fp.fs.readFileSync(path, "utf8").trimEnd(), "stdout");
-        log("\nReload the page → the log keeps growing.", "dim");
+        // ── data file (grows each visit) ─────────────────────────────────
+        const dataPath = "/app/data.json";
+        const prevData = fp.fs.existsSync(dataPath)
+          ? JSON.parse(fp.fs.readFileSync(dataPath, "utf8"))
+          : { totalVisits: 0, history: [] };
+        prevData.totalVisits = visitN;
+        prevData.lastVisit = new Date().toISOString();
+        prevData.history.push({ visit: visitN, ts: Date.now() });
+        fp.fs.writeFileSync(dataPath, JSON.stringify(prevData, null, 2));
 
-        document.getElementById("save").onclick = async () => { await fp.save(KEY); log("snapshot saved ✓", "info"); };
-        document.getElementById("reset").onclick = async () => {
+        // ── auto-save ────────────────────────────────────────────────────
+        await fp.save(KEY);
+        log(`appended visit #${visitN} and saved snapshot ✓`, "dim");
+
+        log("\n── /app/visits.log ───────────────────────────────────────────", "info");
+        log(fp.fs.readFileSync(visitPath, "utf8").trimEnd(), "stdout");
+
+        log("\n── /app/data.json (last 3 history entries) ───────────────────", "info");
+        const d = JSON.parse(fp.fs.readFileSync(dataPath, "utf8"));
+        log(JSON.stringify({ totalVisits: d.totalVisits, lastVisit: d.lastVisit, history: d.history.slice(-3) }, null, 2), "stdout");
+
+        log("\n── virtual FS tree under /app ────────────────────────────────", "info");
+        log(fp.fs.readdirSync("/app").join("  "), "dim");
+
+        log("\n→ Reload the page, the visit counter and history grow across boots.", "dim");
+
+        ui.setStatus(`visit #${visitN} recorded and persisted ✓`, "good");
+
+        // ── button handlers ───────────────────────────────────────────────
+        document.getElementById("btn-save").onclick = async () => {
+          await fp.save(KEY);
+          log("snapshot saved to IndexedDB ✓", "info");
+        };
+        document.getElementById("btn-reset").onclick = async () => {
           const { defaultSnapshotStore } = await import("/dist/browser.js");
           await defaultSnapshotStore().delete(KEY);
-          log("persisted workspace wiped — reload to start fresh.", "stderr");
+          log("persisted workspace wiped, reload to start fresh.", "stderr");
+          ui.setStatus("workspace wiped, reload to restart", "bad");
         };
       } catch (e) {
         log("ERROR: " + (e && e.message), "stderr");
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
     </script>

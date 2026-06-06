@@ -5,7 +5,7 @@ const { createServer } = require("vite");
 log("createServer({ root: '/app' })…");
 createServer({ root: "/app" })
   .then((s) => {
-    log("created — listen()…");
+    log("created, listen()…");
     return s.listen();
   })
   .then((s) => log("listening on :" + s.config.server.port))

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- esbuild-wasm is external from the bundle; served same-origin for Vite. -->
+    <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+      import { loadFiles } from "../lib/seed.js";
+      import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
+
+      const ui = mountShell({
+        title: "Vite Build",
+        eyebrow: "Foundry Node Engine · production build",
+        subtitle:
+          "Runs a real <code>vite build</code> inside this browser tab, no backend, no CI. " +
+          "The React app is compiled to optimised static assets, then served by an in-tab Node HTTP server.",
+        tags: ["Vite", "build", "preview"],
+        layout: "preview",
+        addr: "http://localhost:4000/ · built preview",
+        note: "<b>Production build in the browser.</b> The log below shows the real Vite build output. Once the build completes, the static bundle renders in the frame above.",
+      });
+      const log = ui.log;
+
+      try {
+        if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
+        if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
+
+        const files = await loadFiles("./app/", {
+          "/app/package.json": "package.json",
+          "/app/vite.config.js": "vite.config.js",
+          "/app/index.html": "index.html",
+          "/app/src/main.jsx": "src/main.jsx",
+          "/app/src/App.jsx": "src/App.jsx",
+          "/app/server.js": "server.js",
+        });
+
+        ui.setStatus("booting FoundryNodeEngine…");
+        log("booting FoundryNodeEngine…", "info");
+
+        const engineWorkerSrc = await fetch("/dist/engine-worker.js").then((r) => r.text());
+        const fp = await FoundryNodeEngine.boot({
+          swUrl: "/__sw__.js",
+          files,
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+        });
+        fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
+        fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
+
+        const origin = location.origin;
+        const TRACE = new URLSearchParams(location.search).has("quiet") ? {} : { FP_WORKER_TRACE: "1" };
+        const buildEnv = {
+          FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
+          FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
+          ...TRACE,
+        };
+
+        ui.setStatus("npm install vite + react… (real install, may take a while)");
+        log("$ npm install vite @vitejs/plugin-react react react-dom", "info");
+        const inst = await fp.install(["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19"]);
+        if (inst.exitCode !== 0) {
+          log("✗ install failed:\n" + inst.stderr, "stderr");
+          throw new Error("npm install failed (see log above)");
+        }
+        log("✓ install complete", "stdout");
+
+        await bindRuntimeToServiceWorker(fp);
+
+        ui.setStatus("running vite build… (compiling the React app in-browser)");
+        log("$ node -e \"require('vite').build({root:'/app',logLevel:'info'})\"", "info");
+
+        // Spawn a worker that runs `vite build` so it gets its own thread/event loop.
+        // vite.config.js in /app already has the react plugin; pass configFile to load it.
+        const buildScript = `
+const { build } = require('vite');
+(async () => {
+  await build({ root: '/app', configFile: '/app/vite.config.js', logLevel: 'info', build: { outDir: '/app/dist' } });
+  console.log('BUILD_DONE');
+})().catch((e) => { console.error(String(e && e.stack || e)); process.exitCode = 1; });
+`;
+        fp.fs.writeFileSync("/app/__build__.cjs", buildScript);
+        const buildDone = new Promise((resolve, reject) => {
+          const proc = fp.spawn("node", ["/app/__build__.cjs"], { env: buildEnv });
+          proc.on("output", (t) => {
+            const s = String(t).replace(/\n$/, "");
+            log(s, "stdout");
+            if (s.includes("BUILD_DONE")) resolve();
+          });
+          proc.on("error", (t) => {
+            const s = String(t).replace(/\n$/, "");
+            log(s, "stderr");
+            if (s.includes("process.exitCode = 1")) reject(new Error("vite build failed, see log above"));
+          });
+        });
+
+        const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("vite build timed out after 3 minutes")), 180000));
+        await Promise.race([buildDone, timeout]);
+
+        log("✓ vite build complete, starting static file server on :4000", "stdout");
+        ui.setStatus("starting static file server…");
+
+        const serverReady = new Promise((resolve) => fp.on("server-ready", (p) => p === 4000 && resolve(p)));
+        fp.run("/app/server.js");
+        await serverReady;
+
+        const pUrl = previewUrl(4000, "/");
+        ui.setStatus("✅ build complete, static bundle previewing on :4000", "good");
+        ui.setAddr(pUrl);
+        ui.previewEl.src = pUrl;
+        log("✓ serving built dist/ on :4000, the React app is fully compiled", "stdout");
+      } catch (e) {
+        ui.setStatus("ERROR: " + (e && e.message), "bad");
+        log("ERROR: " + (e && (e.stack || e.message)), "stderr");
+        console.error(e);
+      }
+    </script>
+  </body>
+</html>

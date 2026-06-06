@@ -212,6 +212,14 @@ describe("symlinks / hardlinks / perms", () => {
     expect(codeOf(() => v.readlinkSync("/dir/real"))).toBe("EINVAL");
   });
 
+  it("a symlink CYCLE is ELOOP for stat, and existsSync returns false (never throws)", () => {
+    const v = vol();
+    v.symlinkSync("/b", "/a"); // a → b → a
+    v.symlinkSync("/a", "/b");
+    expect(v.existsSync("/a")).toBe(false);             // Node contract: no throw
+    expect(codeOf(() => v.statSync("/a"))).toBe("ELOOP"); // proper ELOOP, not a stack overflow
+  });
+
   it("hardlink shares content at creation", () => {
     const v = vol();
     v.writeFileSync("/orig", "shared");

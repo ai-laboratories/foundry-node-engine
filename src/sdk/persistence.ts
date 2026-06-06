@@ -5,8 +5,8 @@
  * FoundryNodeEngine persists a workspace as a `VolumeSnapshot` (the CR9 format). The
  * SDK keeps the active snapshot in IndexedDB so a reload restores the app, and
  * fronts it with a bounded in-memory LRU so repeated reads/writes don't churn
- * the database. Two tiers, matching NodePod's "IndexedDB cache + LRU memory
- * handler":
+ * the database. Two tiers, IndexedDB cache + LRU memory
+ * handler:
  *
  *   - `SnapshotStore`           — the async key→snapshot interface.
  *   - `MemorySnapshotStore`     — a `Map` impl (SSR / Node / no-IndexedDB).

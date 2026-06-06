@@ -78,7 +78,7 @@ function walk(node: unknown, visit: (n: AstNode) => void): void {
 }
 
 /** Collect the top-level import/export rewrites (exported for reuse/testing). */
-export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
+export function collectEsmCjsPatches(ast: AstNode, patches: Patch[], importMap: Map<string, string> = new Map()): void {
   const body = ast.body as AstNode[];
   const hasDefault = body.some((n) => n.type === "ExportDefaultDeclaration");
   const hasNamed = body.some((n) => n.type === "ExportNamedDeclaration" || n.type === "ExportAllDeclaration");
@@ -108,11 +108,11 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
 
   for (const node of body) {
     if (node.type === "ImportDeclaration") {
-      collectImport(node, patches);
+      collectImport(node, patches, importMap);
     } else if (node.type === "ExportDefaultDeclaration") {
       collectExportDefault(node, mixed, patches);
     } else if (node.type === "ExportNamedDeclaration") {
-      collectExportNamed(node, patches, hoisted, topLevelFnNames);
+      collectExportNamed(node, patches, hoisted, topLevelFnNames, importMap);
     } else if (node.type === "ExportAllDeclaration") {
       const src = JSON.stringify((node.source as AstNode).value);
       const exported = node.exported as AstNode | null;
@@ -131,7 +131,7 @@ export function collectEsmCjsPatches(ast: AstNode, patches: Patch[]): void {
   }
 }
 
-function collectImport(node: AstNode, patches: Patch[]): void {
+function collectImport(node: AstNode, patches: Patch[], importMap: Map<string, string>): void {
   const src = JSON.stringify((node.source as AstNode).value);
   const specs = node.specifiers as AstNode[];
   if (specs.length === 0) {
@@ -141,30 +141,174 @@ function collectImport(node: AstNode, patches: Patch[]): void {
   const def = specs.find((s) => s.type === "ImportDefaultSpecifier");
   const ns = specs.find((s) => s.type === "ImportNamespaceSpecifier");
   const named = specs.filter((s) => s.type === "ImportSpecifier");
-  const lines: string[] = [];
-  const tmp = `__import_${node.start}`;
-  const needsTmp = !!def && (named.length > 0 || !!ns);
 
-  if (needsTmp) {
-    lines.push(`const ${tmp} = __fp_require(${src})`);
-    lines.push(`const ${(def!.local as AstNode).name} = ${tmp}.__esModule ? ${tmp}.default : ${tmp}`);
-  } else if (def) {
-    lines.push(`const ${(def.local as AstNode).name} = (function(m){return m.__esModule?m.default:m;})(__fp_require(${src}))`);
-  }
-  if (ns) {
-    lines.push(needsTmp ? `const ${(ns.local as AstNode).name} = ${tmp}` : `const ${(ns.local as AstNode).name} = __fp_require(${src})`);
-  }
-  if (named.length > 0) {
-    const binds = named
-      .map((s) => {
-        const imp = (s.imported as AstNode).name as string;
-        const loc = (s.local as AstNode).name as string;
-        return imp === loc ? loc : `${imp}: ${loc}`;
-      })
-      .join(", ");
-    lines.push(needsTmp ? `const { ${binds} } = ${tmp}` : `const { ${binds} } = __fp_require(${src})`);
+  // Capture the module NAMESPACE once; NAMED imports become LIVE bindings —
+  // their use-sites are rewritten to `__ns.x` so a circular import resolves the
+  // value at call time (not captured `undefined` mid-cycle). Default/namespace
+  // stay eager locals (value interop; rarely circular-broken).
+  const nsTmp = `__ns_${node.start}`;
+  const lines = [`const ${nsTmp} = __fp_require(${src})`];
+  if (def) lines.push(`const ${(def.local as AstNode).name} = ${nsTmp} && ${nsTmp}.__esModule ? ${nsTmp}.default : ${nsTmp}`);
+  if (ns) lines.push(`const ${(ns.local as AstNode).name} = ${nsTmp}`);
+  for (const s of named) {
+    const impNode = s.imported as AstNode;
+    const imp = (impNode.type === "Identifier" ? impNode.name : impNode.value) as string;
+    const local = (s.local as AstNode).name as string;
+    const accessor = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(imp) ? `${nsTmp}.${imp}` : `${nsTmp}[${JSON.stringify(imp)}]`;
+    importMap.set(local, accessor);
   }
   patches.push([node.start, node.end, lines.join(";\n") + ";"]);
+}
+
+// ===== Live-binding use-site rewriting ====================================
+// After imports are mapped to `__ns.x` accessors, rewrite every REFERENCE to a
+// named-import local into its accessor — so the value is read at use time
+// (correct for circular ESM). Scope-aware: a reference shadowed by a local
+// binding (param, var/let/const/class/function, catch param) is left alone.
+
+const IS_FUNCTION = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
+const ID_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+// Names a child node DECLARES into the scope it belongs to. For a function we
+// pre-scan params + the function-expression name + hoisted `var`/function decls
+// in the body; for a block we take its immediate lexical (`let`/`const`/`class`/
+// `function`) declarations. (var hoists to the function frame, already covered.)
+function declaredNamesForFunction(fn: AstNode, out: Set<string>): void {
+  for (const p of (fn.params as AstNode[]) ?? []) for (const n of extractBindingNames(p)) out.add(n);
+  if (fn.type !== "FunctionDeclaration" && (fn.id as AstNode)?.name) out.add((fn.id as AstNode).name as string);
+  const body = fn.body as AstNode;
+  if (body && body.type === "BlockStatement") hoistVarsAndFns(body.body as AstNode[], out), lexicalDecls(body.body as AstNode[], out);
+}
+function hoistVarsAndFns(stmts: AstNode[], out: Set<string>): void {
+  const visit = (n: AstNode | null): void => {
+    if (!n || typeof n.type !== "string") return;
+    if (n.type === "VariableDeclaration") {
+      if (n.kind === "var") for (const d of n.declarations as AstNode[]) for (const nm of extractBindingNames(d.id as AstNode)) out.add(nm);
+    } else if (n.type === "FunctionDeclaration") {
+      if ((n.id as AstNode)?.name) out.add((n.id as AstNode).name as string);
+      return; // do NOT descend into a nested function
+    } else if (IS_FUNCTION.has(n.type) || n.type === "ClassDeclaration" || n.type === "ClassExpression") {
+      return; // nested scopes bind their own
+    }
+    for (const k in n) {
+      if (k === "type" || k === "start" || k === "end") continue;
+      const v = n[k];
+      if (Array.isArray(v)) v.forEach((c) => visit(c as AstNode));
+      else if (v && typeof v === "object") visit(v as AstNode);
+    }
+  };
+  for (const s of stmts) visit(s);
+}
+function lexicalDecls(stmts: AstNode[], out: Set<string>): void {
+  for (const n of stmts) {
+    if (n.type === "VariableDeclaration" && (n.kind === "let" || n.kind === "const")) {
+      for (const d of n.declarations as AstNode[]) for (const nm of extractBindingNames(d.id as AstNode)) out.add(nm);
+    } else if ((n.type === "ClassDeclaration" || n.type === "FunctionDeclaration") && (n.id as AstNode)?.name) {
+      out.add((n.id as AstNode).name as string);
+    }
+  }
+}
+
+function rewriteImportUses(ast: AstNode, importMap: Map<string, string>, patches: Patch[]): void {
+  if (importMap.size === 0) return;
+  const stack: Set<string>[] = []; // scope frames (module scope NOT pushed — imports live there)
+  const shadowed = (name: string): boolean => stack.some((f) => f.has(name));
+
+  const visit = (node: AstNode | null, parent: AstNode | null, key: string): void => {
+    if (!node || typeof node.type !== "string") return;
+    // Don't touch import/export specifier machinery (handled elsewhere).
+    if (node.type === "ImportDeclaration" || node.type === "ExportSpecifier" || node.type === "ImportSpecifier") return;
+
+    // Rewrite a reference identifier.
+    if (node.type === "Identifier") {
+      const name = node.name as string;
+      if (importMap.has(name) && !shadowed(name) && isReference(node, parent, key)) {
+        const accessor = importMap.get(name)!;
+        // Object-EXPRESSION shorthand `{ x }` must expand to `{ x: <accessor> }`.
+        if (parent && parent.type === "Property" && (parent.shorthand as boolean) && parent.value === node && (parent as AstNode).__obj !== false) {
+          patches.push([node.start, node.end, `${ID_RE.test(name) ? name : JSON.stringify(name)}: ${accessor}`]);
+        } else {
+          patches.push([node.start, node.end, accessor]);
+        }
+      }
+      return;
+    }
+
+    // Push a scope frame for functions / blocks / loops / catch, then recurse.
+    let pushed = false;
+    if (IS_FUNCTION.has(node.type)) {
+      const f = new Set<string>();
+      declaredNamesForFunction(node, f);
+      stack.push(f);
+      pushed = true;
+    } else if (node.type === "BlockStatement" && !(parent && IS_FUNCTION.has(parent.type) && key === "body")) {
+      const f = new Set<string>();
+      lexicalDecls(node.body as AstNode[], f);
+      hoistVarsAndFns(node.body as AstNode[], f); // catch a bare block's vars too (harmless if redundant)
+      stack.push(f);
+      pushed = true;
+    } else if ((node.type === "ForStatement" || node.type === "ForInStatement" || node.type === "ForOfStatement")) {
+      const f = new Set<string>();
+      const init = (node.init ?? node.left) as AstNode | undefined;
+      if (init && init.type === "VariableDeclaration") for (const d of init.declarations as AstNode[]) for (const nm of extractBindingNames(d.id as AstNode)) f.add(nm);
+      stack.push(f);
+      pushed = true;
+    } else if (node.type === "CatchClause" && node.param) {
+      const f = new Set<string>(extractBindingNames(node.param as AstNode));
+      stack.push(f);
+      pushed = true;
+    }
+
+    // Tag object-expression Property nodes so shorthand expansion only fires for
+    // VALUES (ObjectExpression), not binding patterns (ObjectPattern).
+    if (node.type === "Property") (node as AstNode).__obj = parent?.type === "ObjectExpression";
+
+    for (const k in node) {
+      if (k === "type" || k === "start" || k === "end" || k === "__obj") continue;
+      // Shorthand `{ x }` has key === value (same node) — visit it once (as the
+      // value), so we don't emit two overlapping patches for one identifier.
+      if (node.type === "Property" && (node.shorthand as boolean) && k === "key") continue;
+      const v = node[k];
+      if (Array.isArray(v)) for (const c of v) visit(c as AstNode, node, k);
+      else if (v && typeof v === "object") visit(v as AstNode, node, k);
+    }
+    if (pushed) stack.pop();
+  };
+  visit(ast, null, "");
+}
+
+// Is this Identifier a VALUE reference (vs a property name, binding target, label)?
+function isReference(node: AstNode, parent: AstNode | null, key: string): boolean {
+  if (!parent) return true;
+  switch (parent.type) {
+    case "MemberExpression":
+      return !(key === "property" && !(parent.computed as boolean)); // obj.NAME → not a ref
+    case "Property": {
+      // ObjectExpression value (or shorthand value) is a ref; the key is not.
+      if ((parent as AstNode).__obj === false) return false; // inside an ObjectPattern → binding
+      if (key === "key" && !(parent.computed as boolean) && !(parent.shorthand as boolean)) return false;
+      return true;
+    }
+    case "LabeledStatement":
+    case "BreakStatement":
+    case "ContinueStatement":
+      return key !== "label";
+    // Declaration/binding targets are not references (they create the binding):
+    case "VariableDeclarator":
+      return key !== "id";
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+    case "ArrowFunctionExpression":
+      return key !== "id" && key !== "params";
+    case "ClassDeclaration":
+    case "ClassExpression":
+      return key !== "id";
+    case "MethodDefinition":
+    case "PropertyDefinition":
+      return !(key === "key" && !(parent.computed as boolean));
+    default:
+      return true;
+  }
 }
 
 function collectExportDefault(node: AstNode, mixed: boolean, patches: Patch[]): void {
@@ -179,7 +323,7 @@ function collectExportDefault(node: AstNode, mixed: boolean, patches: Patch[]): 
   }
 }
 
-function collectExportNamed(node: AstNode, patches: Patch[], hoisted: string[], topLevelFnNames: Set<string>): void {
+function collectExportNamed(node: AstNode, patches: Patch[], hoisted: string[], topLevelFnNames: Set<string>, importMap: Map<string, string> = new Map()): void {
   const decl = node.declaration as AstNode | null;
   if (decl) {
     if (decl.type === "FunctionDeclaration") {
@@ -226,7 +370,11 @@ function collectExportNamed(node: AstNode, patches: Patch[], hoisted: string[], 
     for (const s of node.specifiers as AstNode[]) {
       const local = (s.local as AstNode).name as string;
       const exported = (s.exported as AstNode).name as string;
-      if (topLevelFnNames.has(local)) hoisted.push(`exports.${exported} = ${local}`);
+      // Re-exporting an imported binding (`import {x}; export {x}`): emit a LIVE
+      // getter onto the accessor so it tracks the source module (circular-safe).
+      const accessor = importMap.get(local);
+      if (accessor) hoisted.push(`Object.defineProperty(exports, ${JSON.stringify(exported)}, { get(){ return ${accessor}; }, enumerable: true, configurable: true })`);
+      else if (topLevelFnNames.has(local)) hoisted.push(`exports.${exported} = ${local}`);
       else inPlace.push(`exports.${exported} = ${local}`);
     }
     patches.push([node.start, node.end, inPlace.length ? inPlace.join(";\n") + ";" : ""]);
@@ -260,9 +408,29 @@ function applyPatches(code: string, patches: Patch[]): string {
 export function esmToCjs(code: string): string {
   const ast = parseModule(code);
   const patches: Patch[] = [];
-  collectEsmCjsPatches(ast, patches);
+  const importMap = new Map<string, string>();
+  collectEsmCjsPatches(ast, patches, importMap);
+  rewriteImportUses(ast, importMap, patches); // named imports → live `__ns.x` accessors
   collectDynamicPatches(ast, patches);
   return applyPatches(code, patches);
+}
+
+/** A CJS module is NOT run through esmToCjs, but it may still use dynamic
+ *  `import(x)` / `import.meta` (Node supports `import()` from CommonJS). Convert
+ *  just those so they hit the engine's loader instead of the host's native
+ *  `import()`, which can't resolve a bare/VFS specifier ("Failed to resolve
+ *  module specifier"). No-op for the vast majority of CJS files. */
+export function convertDynamicImports(code: string): string {
+  if (!/\bimport\s*[(.]/.test(code)) return code; // no import()/import.meta → nothing to do
+  let ast: AstNode;
+  try {
+    ast = parse(code, "module"); // strict; allows import.meta + (via the flag) top-level return
+  } catch {
+    try { ast = parse(code, "script"); } catch { return code; } // sloppy-mode CJS w/ import()
+  }
+  const patches: Patch[] = [];
+  collectDynamicPatches(ast, patches);
+  return patches.length ? applyPatches(code, patches) : code;
 }
 
 /**
