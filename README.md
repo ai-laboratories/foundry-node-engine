@@ -164,7 +164,7 @@ The [examples/](./examples/) directory is a runnable, branded browser gallery of
 |---|---|
 | **Core runtime** | `basic` · `terminal` (xterm) · `custom-commands` · `npm-install` · `git` (clean-room git on the VFS) · `typescript` (real `.ts`, no build step) · `napi-argon2` (Rust→WASM napi-rs addon) · `worker-threads` · `multi-boot` · `child-process` · `process-stream` |
 | **Servers & networking** | `express` · `http-preview` · `sse-stream` · `ws-echo` |
-| **Frameworks & build** | `react` / `vue` (Vite 7 dev + HMR) · `react-vite-tailwind-radix-shadcn` (Tailwind 3 + real Radix UI + shadcn/ui) · `nuxt` (Nuxt 4, Nitro + Vite, built & served) · `three-app` (live WebGL) · `scss` · `hmr` · `vite-build` (production build) |
+| **Frameworks & build** | `react` / `vue` / `svelte` (Vite 7 dev + HMR) · `react-vite-tailwind-radix-shadcn` (Tailwind 3 + real Radix UI + shadcn/ui) · `react-vite-material-ui` (Material UI + Emotion) · `nuxt` (Nuxt 4, Nitro + Vite, built & served) · `three-app` (live WebGL) · `scss` · `hmr` · `vite-build` (production build) |
 | **Full-stack & data** | `html+express+sqlite` · `vite+react+express+sqlite` / `vite+vue+express+sqlite` (front-end + Express/SQLite across two worker threads) · `sqlite-wasm` · `snapshot-persistence` · `workspace-export` |
 
 Build the bundle, then serve the gallery:

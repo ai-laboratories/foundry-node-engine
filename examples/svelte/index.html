@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- esbuild-wasm (left external from the bundle) loaded same-origin for Vite. -->
+    <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { mountShell } from "../lib/shell.js";
+      import { runFramework } from "../lib/framework-harness.js";
+      import { loadFiles } from "../lib/seed.js";
+
+      mountShell({
+        title: "Svelte + Vite",
+        eyebrow: "Foundry Node Engine · framework dev server",
+        subtitle:
+          "Installs Vite 7 + <code>svelte@^5</code> + <code>@sveltejs/vite-plugin-svelte</code> in-tab, then compiles a polished page built with " +
+          "<b>Svelte 5</b> — runes (<code>$state</code> / <code>$derived</code>), two-way bindings and scoped styles. The Svelte compiler is 100% " +
+          "JavaScript, so every <code>.svelte</code> SFC is transformed on-device in the engine's Vite worker, live in the iframe.",
+        tags: ["npm install", "Vite 7", "Svelte 5", "runes", "scoped CSS", "HMR"],
+        layout: "preview",
+        previewDark: true,
+        addr: "http://localhost:5173/ · in-tab preview",
+        note: "<b>A real Svelte 5 app, fully on-device.</b> When the dev server boots, a dark page renders — a counter (<code>$state</code>), a slider (<code>bind:value</code>), a toggle and a reactive to-do list (<code>{#each}</code>, deep reactivity). Then try <b>✎ Edit source live (HMR)</b>, <b>⟳ Reload preview</b> and <b>⬇ Export workspace .zip</b>.",
+      });
+
+      // Seed the project: configs + the Svelte SFCs. The compiler transforms these
+      // in the Vite worker, so every .svelte file must be present before the boot.
+      const files = await loadFiles("./app/", {
+        "/app/package.json": "package.json",
+        "/app/vite.config.js": "vite.config.js",
+        "/app/svelte.config.js": "svelte.config.js",
+        "/app/index.html": "index.html",
+        "/app/src/main.js": "src/main.js",
+        "/app/src/App.svelte": "src/App.svelte",
+        "/app/src/Stat.svelte": "src/Stat.svelte",
+        "/app/src/Live.svelte": "src/Live.svelte",
+        "/app/dev.js": "dev.js",
+      });
+
+      // HMR test: each click rewrites /app/src/Live.svelte (host-side) — the badge in
+      // the hero. The whole page stays mounted; only the badge hot-swaps and its
+      // counter state survives the swap = Svelte HMR. (`<\/script>` / `<\/style>`
+      // escaped so they don't terminate THIS page's module script.)
+      const liveSource = (rev) =>
+        "<script>\n" +
+        "  let n = $state(0);\n" +
+        "<\/script>\n\n" +
+        '<div class="live">🔥 HMR edit #' + rev + " <button onclick={() => n++}>count is {n}</button></div>\n\n" +
+        "<style>\n" +
+        "  .live { display: inline-flex; align-items: center; gap: 8px; border: 1px solid rgba(94,234,212,.3); background: rgba(94,234,212,.1); border-radius: 999px; padding: 5px 12px; font-size: 12px; color: #99f6e4; }\n" +
+        "  button { border: 0; background: rgba(255,255,255,.12); color: #fff; border-radius: 6px; padding: 2px 9px; font: inherit; font-weight: 600; cursor: pointer; }\n" +
+        "<\/style>\n";
+
+      runFramework({
+        install: [
+          // vite-plugin-svelte v6 is the line that peers on Vite 7 (v5 caps at Vite 6).
+          "vite@^7", "@sveltejs/vite-plugin-svelte@^6", "svelte@^5",
+        ],
+        files,
+        entry: "/app/dev.js",
+        port: 5173,
+        hmr: { file: "/app/src/Live.svelte", content: liveSource },
+      });
+    </script>
+  </body>
+</html>

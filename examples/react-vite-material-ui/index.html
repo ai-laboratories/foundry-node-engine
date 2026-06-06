@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- esbuild-wasm (left external from the bundle) loaded same-origin for Vite. -->
+    <script type="importmap">{ "imports": { "esbuild-wasm": "/vendor/esbuild-wasm.js" } }</script>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      import { mountShell } from "../lib/shell.js";
+      import { runFramework } from "../lib/framework-harness.js";
+      import { loadFiles } from "../lib/seed.js";
+
+      mountShell({
+        title: "React + Vite + Material UI",
+        eyebrow: "Foundry Node Engine · framework dev server",
+        subtitle:
+          "Installs Vite 7 + React 19 + <code>@mui/material</code> + <code>@emotion/*</code> in-tab, then compiles a polished dark page built " +
+          "<b>entirely with Material UI</b> — no Tailwind, no Radix. MUI styles via Emotion (CSS-in-JS) at runtime in the browser; the engine just " +
+          "installs the packages, dep-optimizes them with Vite and serves the dev server — all on-device.",
+        tags: ["npm install", "Vite 7", "React 19", "Material UI", "Emotion", "dark theme", "HMR"],
+        layout: "preview",
+        previewDark: true,
+        addr: "http://localhost:5173/ · in-tab preview",
+        note: "<b>A full Material UI page, fully on-device.</b> When the dev server boots, a dark MUI page renders: an AppBar, a hero, and a showcase of 12 MUI components (Button, Chip, Alert, Avatar, Switch, Slider, Checkbox, TextField, Rating, Progress, Tabs, Accordion). Then try <b>✎ Edit source live (HMR)</b>, <b>⟳ Reload preview</b> and <b>⬇ Export workspace .zip</b>.",
+      });
+
+      // Seed the project: stock Vite config + the single-file MUI app. No PostCSS /
+      // Tailwind config — MUI needs no build-time CSS step.
+      const files = await loadFiles("./app/", {
+        "/app/package.json": "package.json",
+        "/app/vite.config.js": "vite.config.js",
+        "/app/index.html": "index.html",
+        "/app/src/main.jsx": "src/main.jsx",
+        "/app/src/App.jsx": "src/App.jsx",
+        "/app/src/Live.jsx": "src/Live.jsx",
+        "/app/dev.js": "dev.js",
+      });
+
+      // HMR test: each click rewrites /app/src/Live.jsx (host-side) — the small
+      // badge in the hero. The whole showcase stays mounted; only the badge hot-
+      // swaps and its counter state survives the swap = react-refresh HMR.
+      const liveSource = (rev) =>
+        'import { useState } from "react";\n' +
+        'import Stack from "@mui/material/Stack";\n' +
+        'import Chip from "@mui/material/Chip";\n' +
+        'import Button from "@mui/material/Button";\n' +
+        "export default function Live() {\n" +
+        "  const [n, setN] = useState(0);\n" +
+        "  return (\n" +
+        '    <Stack direction="row" spacing={1.5} alignItems="center">\n' +
+        '      <Chip color="secondary" variant="outlined" size="small" label="🔥 HMR edit #' + rev + '" />\n' +
+        '      <Button size="small" variant="contained" onClick={() => setN((c) => c + 1)}>count is {n}</Button>\n' +
+        "    </Stack>\n" +
+        "  );\n" +
+        "}\n";
+
+      runFramework({
+        install: [
+          "vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19",
+          // Material UI is pure JS (React + Emotion CSS-in-JS) — no native binaries,
+          // no build-time CSS step — so it installs and compiles on-device.
+          "@mui/material", "@emotion/react", "@emotion/styled",
+        ],
+        files,
+        entry: "/app/dev.js",
+        port: 5173,
+        hmr: { file: "/app/src/Live.jsx", content: liveSource },
+      });
+    </script>
+  </body>
+</html>

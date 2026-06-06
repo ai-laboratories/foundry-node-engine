@@ -83,7 +83,9 @@ const GALLERY = [
     items: [
       { slug: "react", icon: "⚛️", title: "React + Vite", desc: "Vite 7 + React dev server, installed from npm and previewed live with HMR.", tags: ["React", "Vite", "HMR"] },
       { slug: "vue", icon: "🟢", title: "Vue + Vite", desc: "Vite + Vue dev server, installed and previewed live in-tab.", tags: ["Vue", "Vite"] },
+      { slug: "svelte", icon: "🔶", title: "Svelte + Vite", desc: "Vite + Svelte 5 dev server — runes, bindings and scoped styles, the .svelte compiler running on-device, previewed live with HMR.", tags: ["Svelte 5", "Vite", "runes", "HMR"] },
       { slug: "react-vite-tailwind-radix-shadcn", icon: "🎨", title: "React + Vite + Tailwind + RadixUI + Shadcn", desc: "One page, three styling stacks: a pure-Tailwind layout plus 10 pure-Tailwind, 10 Radix UI and 10 shadcn/ui components, compiled on-device.", tags: ["Tailwind v3", "Radix UI", "shadcn/ui", "React", "JIT"] },
+      { slug: "react-vite-material-ui", icon: "🧩", title: "React + Vite + Material UI", desc: "A polished dark page built entirely with Material UI (MUI + Emotion) — 12 components, installed from npm and compiled on-device.", tags: ["Material UI", "Emotion", "React", "Vite", "dark theme"] },
       { slug: "nuxt", icon: "⛰️", title: "Nuxt 4", desc: "The heaviest target, a full Nuxt 4 app built (Nitro + Vite) and served.", tags: ["Nuxt", "Nitro", "SSR"] },
       { slug: "three-app", icon: "🧊", title: "three.js", desc: "A live three.js scene rendered on the GPU, drag to orbit, scroll to zoom.", tags: ["three.js", "WebGL"] },
       { slug: "scss", icon: "🎨", title: "SCSS", desc: "Compile SCSS to CSS on-device with the real Sass toolchain.", tags: ["Sass", "build"] },
