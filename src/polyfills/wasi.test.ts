@@ -22,7 +22,10 @@ function setup(opts: { args?: string[]; env?: Record<string, string>; preopens?:
   wasi.start({ exports: { memory, _start: () => {} } } as unknown as WebAssembly.Instance);
   const view = new DataView(memory.buffer);
   const bytes = new Uint8Array(memory.buffer);
-  const imp = wasi.getImportObject().wasi_snapshot_preview1 as Record<string, (...a: number[]) => number>;
+  // `i64` WASI params arrive from real WASM as a single BigInt (the standard
+  // BigInt-integration ABI), so calls below pass `0n` etc. where the spec lists
+  // an i64 (path_open rights, fd_seek offset, fd_readdir cookie, clock precision).
+  const imp = wasi.getImportObject().wasi_snapshot_preview1 as Record<string, (...a: Array<number | bigint>) => number>;
   return { vol, out, err, imp, view, bytes };
 }
 
@@ -49,7 +52,7 @@ describe("WASI args / environ / random / clock", () => {
     const { imp, bytes, view } = setup();
     imp.random_get(500, 16);
     expect(bytes.subarray(500, 516).some((b) => b !== 0)).toBe(true);
-    imp.clock_time_get(0, 0, 0, 600);
+    imp.clock_time_get(0, 0n, 600); // (id, precision:i64, timePtr)
     expect(view.getBigUint64(600, true) > BigInt(0)).toBe(true);
   });
 });
@@ -71,7 +74,8 @@ describe("WASI file I/O over the VFS", () => {
     const { imp, vol, view, bytes } = setup({ preopens: { "/": "/sandbox" } });
     // path_open dir fd = 3 (first preopen). Create "out.txt".
     bytes.set(enc.encode("out.txt"), 50);
-    const r = imp.path_open(3, 0, 50, 7, /*CREAT*/ 1, 0, 0, 0, 0, 0, 400);
+    // (dirFd, dirflags, pathPtr, pathLen, oflags, rightsBase:i64, rightsInh:i64, fdflags, fdOutPtr)
+    const r = imp.path_open(3, 0, 50, 7, /*CREAT*/ 1, 0n, 0n, 0, 400);
     expect(r).toBe(0);
     const fd = view.getUint32(400, true);
     expect(fd).toBeGreaterThanOrEqual(3);
@@ -84,7 +88,7 @@ describe("WASI file I/O over the VFS", () => {
     expect(dec.decode(vol.readFileSync("/sandbox/out.txt"))).toBe("payload");
 
     // Seek to 0 and read it back.
-    imp.fd_seek(fd, 0, 0, /*SET*/ 0, 710);
+    imp.fd_seek(fd, 0n, /*SET*/ 0, 710); // (fd, offset:i64, whence, newOffsetPtr)
     view.setUint32(800, 900, true); // read iov.buf
     view.setUint32(804, 16, true); // read iov.len
     imp.fd_read(fd, 800, 1, 820);
@@ -99,7 +103,7 @@ describe("WASI file I/O over the VFS", () => {
     vol.mkdirSync("/sandbox", { recursive: true });
     vol.writeFileSync("/sandbox/a.txt", "1");
     vol.writeFileSync("/sandbox/b.txt", "2");
-    imp.fd_readdir(3, 1000, 4096, 0, 0, 1990);
+    imp.fd_readdir(3, 1000, 4096, 0n, 1990); // (fd, bufPtr, bufLen, cookie:i64, bufUsedPtr)
     const used = view.getUint32(1990, true);
     expect(used).toBeGreaterThan(0);
     // First dirent: namlen at +16, name at +24.

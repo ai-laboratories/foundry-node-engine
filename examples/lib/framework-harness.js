@@ -179,7 +179,12 @@ export async function runFramework(cfg) {
     }
 
     fp.on("preview-message", (d) => {
-      const payload = d && typeof d === "object" && d.__fp ? d.__fp : d;
+      // The preview client tags messages with a boolean marker `__fp: true` and
+      // puts the fields (type/url/level/…) on the object itself. Only unwrap when
+      // `__fp` is an actual nested payload object; otherwise the message IS `d`.
+      // (Treating the `true` marker as the payload made every message log as
+      // `[preview undefined]` and silently broke the sqlite bridge.)
+      const payload = d && typeof d === "object" && d.__fp && typeof d.__fp === "object" ? d.__fp : d;
       if (payload && payload.type === "sqlite") {
         void runSqliteRequest(payload).catch((err) => {
           log(`sqlite bridge error: ${err && (err.stack || err.message) || err}`, "stderr");
@@ -233,10 +238,9 @@ export async function runFramework(cfg) {
     const env = {
       FP_ESBUILD_WASM_URL: origin + "/vendor/esbuild.wasm",
       FP_ESBUILD_MODULE_URL: origin + "/vendor/esbuild-wasm.js",
-      // Narrate EVERY VFS op so a stuck boot shows exactly where it stalled. The
-      // worker now BATCHES these emits and the page renders them rAF-coalesced
-      // (see makeLog), so full visibility no longer costs the per-op flood it used
-      // to. Set `?quiet` to turn the narration off entirely.
+      // Narrate EVERY VFS op (batched + rAF-coalesced by makeLog) so the full boot
+      // is visible — the same detailed runtime console every framework example
+      // shows. `?quiet` turns the per-op narration off.
       ...(new URLSearchParams(location.search).has("quiet") ? {} : { FP_WORKER_TRACE: "1" }),
     };
 

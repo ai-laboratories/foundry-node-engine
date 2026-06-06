@@ -74,12 +74,25 @@ export function createWsBridge(
 
   return (data, post) => {
     if (data.type === "ws:open") {
-      // Open an in-engine client to the resolved port. Use the ORIGINAL url when
-      // present (preserves Vite's HMR `?token=…` + path) and the subprotocol
-      // ('vite-hmr'), so the in-engine upgrade handshake validates exactly as the
-      // iframe's socket would. A connect to a port with no ws server / upgrade
-      // handler emits `error` (ECONNREFUSED) → ws:error below.
-      const url = data.url ?? `ws://localhost:${data.port}`;
+      // Open an in-engine client to the port the SW RESOLVED for this socket
+      // (`data.port`), preserving the original path + query (Vite's HMR `?token=…`)
+      // and subprotocol ('vite-hmr') so the upgrade handshake validates exactly as
+      // the iframe's socket would. Dialing `data.url` VERBATIM instead would use the
+      // url's own port — and Vite's HMR client first tries the PAGE origin (e.g.
+      // :4400, the host page's port), which has no in-engine server, so it errors
+      // and Vite logs "Direct websocket connection fallback" before retrying the
+      // direct target. Pinning to the resolved engine port makes that first attempt
+      // land on the dev server (:5173) and connect cleanly. A port with no ws
+      // server / upgrade handler still emits `error` (ECONNREFUSED) → ws:error below.
+      let url = `ws://localhost:${data.port}`;
+      if (data.url) {
+        try {
+          const u = new URL(data.url);
+          url += u.pathname + u.search;
+        } catch {
+          // unparseable original url → keep the bare resolved-port url
+        }
+      }
       const client = new WebSocketCtor(url, data.protocol);
       sockets.set(data.socketId, client);
       client.on("open", () => post({ type: "ws:open-ack", socketId: data.socketId }));

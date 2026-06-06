@@ -83,7 +83,7 @@ const GALLERY = [
     items: [
       { slug: "react", icon: "⚛️", title: "React + Vite", desc: "Vite 7 + React dev server, installed from npm and previewed live with HMR.", tags: ["React", "Vite", "HMR"] },
       { slug: "vue", icon: "🟢", title: "Vue + Vite", desc: "Vite + Vue dev server, installed and previewed live in-tab.", tags: ["Vue", "Vite"] },
-      { slug: "shadcn", icon: "💎", title: "Tailwind + shadcn/ui", desc: "Tailwind + shadcn/ui components built and previewed on-device.", tags: ["Tailwind", "shadcn"] },
+      { slug: "shadcn", icon: "🎨", title: "Tailwind CSS", desc: "A polished React UI built with pure Tailwind v3 utilities, compiled on-device.", tags: ["Tailwind v3", "React", "JIT"] },
       { slug: "nuxt", icon: "⛰️", title: "Nuxt 4", desc: "The heaviest target, a full Nuxt 4 app built (Nitro + Vite) and served.", tags: ["Nuxt", "Nitro", "SSR"] },
       { slug: "three-app", icon: "🧊", title: "three.js", desc: "A live three.js scene rendered on the GPU, drag to orbit, scroll to zoom.", tags: ["three.js", "WebGL"] },
       { slug: "scss", icon: "🎨", title: "SCSS", desc: "Compile SCSS to CSS on-device with the real Sass toolchain.", tags: ["Sass", "build"] },

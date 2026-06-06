@@ -1,11 +1,14 @@
-// Tailwind 4 runs through its dedicated PostCSS plugin, `@tailwindcss/postcss`
-// (it replaces the old `tailwindcss` + `autoprefixer` pair — v4 vendor-prefixes
-// itself). Tailwind 4's scanner is `@tailwindcss/oxide`; its native build can't
-// load in the engine, but the `@tailwindcss/oxide-wasm32-wasi` fallback (pulled
-// in alongside) runs on the same wasm path the engine already uses. Vite
-// auto-loads this config.
+// Tailwind 3 runs as a pair of PostCSS plugins: `tailwindcss` (the JIT engine —
+// pure JavaScript: it scans the `content` globs from the config and generates
+// only the utilities actually used) + `autoprefixer`. Vite auto-loads this file.
+//
+// Why v3 here: it's 100% JS with no native/wasm scanner (Tailwind 4's Oxide) and
+// no native CSS transformer (lightningcss), so the whole pipeline runs on-device
+// in the engine. We point Tailwind at the config explicitly — the runtime's
+// cwd-based config auto-resolution doesn't discover it inside the VFS.
 export default {
   plugins: {
-    "@tailwindcss/postcss": {},
+    tailwindcss: { config: "/app/tailwind.config.cjs" },
+    autoprefixer: {},
   },
 };

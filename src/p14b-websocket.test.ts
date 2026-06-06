@@ -169,6 +169,29 @@ describe("createWsBridge — round-trip against a real in-engine ws server", () 
     if (err && err.type === "ws:error") expect(err.message).toMatch(/ECONNREFUSED/);
   });
 
+  it("dials the SW-RESOLVED port, not the url's own port (Vite HMR connects first try)", async () => {
+    const { ws, bridge, posted, post } = setup();
+    // The dev server (e.g. Vite's HMR ws) lives on the resolved port 8082.
+    const wss = new ws.WebSocketServer({ port: 8082 });
+    wss.on("connection", (...a: unknown[]) => {
+      const sock = a[0] as { on(e: string, cb: (m: unknown) => void): void; send(d: string): void };
+      sock.on("message", (m) => sock.send("echo:" + m));
+    });
+    // Vite's HMR client first tries the PAGE origin (:4400 — no engine server),
+    // but the SW resolved this socket to the dev port (8082). The bridge must dial
+    // 8082 (preserving the url's path/`?token`), so the FIRST attempt connects and
+    // Vite never logs "Direct websocket connection fallback". Before the fix the
+    // bridge used the url verbatim → dialed :4400 → ws:error → fallback.
+    bridge({ type: "ws:open", socketId: "h1", port: 8082, url: "ws://localhost:4400/?token=abc", protocol: "vite-hmr" }, post);
+    await tick();
+    expect(posted.some((m) => m.type === "ws:open-ack" && m.socketId === "h1")).toBe(true);
+    expect(posted.some((m) => m.type === "ws:error")).toBe(false);
+    bridge({ type: "ws:send", socketId: "h1", data: "ping" }, post);
+    await tick();
+    const msg = posted.find((m) => m.type === "ws:message");
+    expect(msg && msg.type === "ws:message" && msg.data).toBe("echo:ping");
+  });
+
   it("supports multiple independent sockets per preview", async () => {
     const { ws, bridge, posted, post } = setup();
     const wss = new ws.WebSocketServer({ port: 8082 });

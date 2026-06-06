@@ -117,7 +117,7 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
 
     buildImports(): Record<string, (...a: number[]) => number> {
       const ok = E.SUCCESS;
-      return {
+      const imports: Record<string, (...a: number[]) => number> = {
         args_sizes_get: (argcPtr, bufSizePtr) => {
           this.refreshMemory();
           this.mem.setUint32(argcPtr, this.args.length, true);
@@ -152,7 +152,16 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
           }
           return ok;
         },
-        clock_time_get: (_id, _precisionLo, _precisionHi, timePtr) => {
+        // NOTE on the `i64` ABI: WebAssembly passes every `i64` PARAMETER to a JS
+        // import as a single BigInt (the standard BigInt-integration ABI — without
+        // it, instantiating a module with i64 imports would throw). So a WASI
+        // function's i64 args are ONE param each, NOT two i32 halves. Functions
+        // below that take i64 params (clock_time_get's precision, fd_seek's offset,
+        // fd_readdir's cookie, path_open's two rights masks) declare them as a
+        // single arg so the trailing pointer args land at the right index. (Getting
+        // this wrong silently shifts e.g. path_open's `fdOutPtr` off the end → the
+        // opened fd is never written back → callers read fd 0 → every dir read fails.)
+        clock_time_get: (_id, _precision, timePtr) => {
           this.refreshMemory();
           const ns = BigInt(Math.floor((globalThis.performance?.now?.() ?? Date.now()) * 1e6));
           this.mem.setBigUint64(timePtr, ns, true);
@@ -251,11 +260,12 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
           this.mem.setUint32(nreadPtr, read, true);
           return ok;
         },
-        fd_seek: (fd, offsetLo, _offsetHi, whence, newOffsetPtr) => {
+        fd_seek: (fd, offset, whence, newOffsetPtr) => {
           const f = this.fds.get(fd);
           if (!f) return E.BADF;
+          const off = Number(offset); // i64 → BigInt; coerce for arithmetic
           const size = this.fileBytes(f).length;
-          f.offset = whence === WHENCE.SET ? offsetLo : whence === WHENCE.CUR ? f.offset + offsetLo : size + offsetLo;
+          f.offset = whence === WHENCE.SET ? off : whence === WHENCE.CUR ? f.offset + off : size + off;
           this.refreshMemory();
           this.mem.setBigUint64(newOffsetPtr, BigInt(f.offset), true);
           return ok;
@@ -272,7 +282,20 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
           if (!vol.existsSync(vfsPath)) return E.NOENT;
           return this.writeFilestat(statPtr, vfsPath);
         },
-        path_open: (dirFd, _dirflags, pathPtr, pathLen, oflags, _rightsLo, _rightsHi, _rightsInhLo, _rightsInhHi, _fdflags, fdOutPtr) => {
+        // The MemoryVolume has no symlinks, so a readlink is always either a
+        // missing path (NOENT) or a real, non-symlink entry (INVAL — POSIX's
+        // "not a symbolic link"). Directory walkers like Tailwind's Oxide scanner
+        // import this and probe entries with it; both errnos tell them "treat as
+        // a regular file and keep going". (Without this import the wasm fails to
+        // instantiate at all — `LinkError: path_readlink requires a callable`.)
+        path_readlink: (dirFd, pathPtr, pathLen, _bufPtr, _bufLen, bufUsedPtr) => {
+          const dir = this.fds.get(dirFd);
+          if (!dir) return E.BADF;
+          const vfsPath = this.resolveGuest(dir, this.readString(pathPtr, pathLen));
+          this.setU32(bufUsedPtr, 0);
+          return vol.existsSync(vfsPath) ? E.INVAL : E.NOENT;
+        },
+        path_open: (dirFd, _dirflags, pathPtr, pathLen, oflags, _rightsBase, _rightsInh, _fdflags, fdOutPtr) => {
           const dir = this.fds.get(dirFd);
           if (!dir || dir.type !== "dir") return E.BADF;
           const guestRel = this.readString(pathPtr, pathLen);
@@ -313,18 +336,26 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
           vol.rmSync(this.resolveGuest(dir, this.readString(pathPtr, pathLen)), { recursive: true });
           return ok;
         },
-        fd_readdir: (fd, bufPtr, bufLen, _cookieLo, _cookieHi, bufUsedPtr) => {
+        fd_readdir: (fd, bufPtr, bufLen, cookie, bufUsedPtr) => {
           const f = this.fds.get(fd);
           if (!f || f.type !== "dir") return E.BADF;
           const names = vol.readdirSync(f.vfsPath);
+          // The cookie is opaque resume state: each dirent's `d_next` is the cookie
+          // to pass back to read entries AFTER it. We use the entry INDEX as the
+          // cookie, so a paginated read (a dir whose entries overflow one buffer)
+          // resumes from `start` instead of re-reading page one forever. Ignoring
+          // it (returning page one every call) makes Rust's `read_dir` spin — the
+          // infinite loop that hung Tailwind's Oxide scan over large directories.
+          const start = Number(cookie);
           this.refreshMemory();
           let off = 0;
-          for (const name of names) {
+          for (let i = start; i < names.length; i++) {
+            const name = names[i];
             const nameBytes = enc.encode(name);
             const entSize = 24 + nameBytes.length;
             if (off + entSize > bufLen) break;
             // dirent: d_next(8) d_ino(8) d_namlen(4) d_type(1)
-            this.mem.setBigUint64(bufPtr + off, BigInt(off + entSize), true);
+            this.mem.setBigUint64(bufPtr + off, BigInt(i + 1), true); // cookie to resume AFTER this entry
             this.mem.setBigUint64(bufPtr + off + 8, BigInt(0), true);
             this.mem.setUint32(bufPtr + off + 16, nameBytes.length, true);
             this.mem.setUint8(bufPtr + off + 20, vol.statSync(posixPath.join(f.vfsPath, name)).isDirectory() ? FT.DIRECTORY : FT.REGULAR_FILE);
@@ -335,6 +366,7 @@ export function createWasi(vol: MemoryVolume, stdout: (s: string) => void, stder
           return ok;
         },
       };
+      return imports;
     }
 
     setU32(ptr: number, value: number): void {
