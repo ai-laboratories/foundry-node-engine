@@ -111,7 +111,7 @@ builds** (`vite build`, Nuxt) run the same way.
 - `fp.request(port, { path, … })` / `fp.port()` / `fp.ports()` — preview routing
 - `fp.snapshot()` / `fp.restore(snap)` — the portable workspace format
 - `fp.save(key)` / `fp.load(key)` — IndexedDB + LRU persistence
-- `fp.createTerminal({ prompt, history })` — an xterm-bindable terminal session
+- `fp.createTerminal({ prompt, history })` — an xterm-bindable terminal session; `term.registerCommand(name, handler)` adds your own commands (async-capable — they can `await` a `fetch`/`fp.request`, e.g. a `ping`)
 - `fp.export({ format: 'json'|'binary'|'zip' })` · `fp.reloadPreview(iframe)` · `fp.deliverPreviewMessage(data)` — WebContainer-parity surface (P14d)
 - events: `output` · `error` · `server-ready` · `port` · `preview-message` · `exit`
 
@@ -157,15 +157,19 @@ pnpm typecheck  # tsc --noEmit
 - [docs/commands.md](./docs/commands.md) — **shell command reference**: every built-in command (coreutils + `node`/`npm`/`git`) with a one-line description.
 - [docs/how-it-works.md](./docs/how-it-works.md) — architecture (VFS, engine, threading, shell, npm, preview).
 - [docs/service-worker-setup.md](./docs/service-worker-setup.md) — serving `/__sw__.js` + cross-origin isolation (Vite / Next / custom) + the page↔SW preview bridge.
-- [docs/CHANGELOG.md](./docs/CHANGELOG.md) — recent engine work (Nuxt bring-up, in-browser build pipeline, napi-rs WASM addons, cross-thread hardening).
-The [examples/](./examples/) directory is a runnable, branded browser gallery of **29 demos**:
+- [docs/CHANGELOG.md](./docs/CHANGELOG.md) — recent engine work (UI-framework matrix + styling pipelines, terminal networking, dynamic-`import()` interop; Nuxt bring-up, in-browser build pipeline, napi-rs WASM addons, cross-thread hardening).
+The [examples/](./examples/) directory is a runnable, branded browser gallery of **31 demos**:
 
 | Category | Examples |
 |---|---|
-| **Core runtime** | `basic` · `terminal` (xterm) · `custom-commands` · `npm-install` · `git` (clean-room git on the VFS) · `typescript` (real `.ts`, no build step) · `napi-argon2` (Rust→WASM napi-rs addon) · `worker-threads` · `multi-boot` · `child-process` · `process-stream` |
+| **Core runtime** | `basic` · `terminal` (xterm, with a `ping` command + a spawned Express worker) · `custom-commands` · `npm-install` · `git` (clean-room git on the VFS) · `typescript` (real `.ts`, no build step) · `napi-argon2` (Rust→WASM napi-rs addon) · `worker-threads` · `multi-boot` · `child-process` · `process-stream` |
 | **Servers & networking** | `express` · `http-preview` · `sse-stream` · `ws-echo` |
 | **Frameworks & build** | `react` / `vue` / `svelte` (Vite 7 dev + HMR) · `react-vite-tailwind-radix-shadcn` (Tailwind 3 + real Radix UI + shadcn/ui) · `react-vite-material-ui` (Material UI + Emotion) · `nuxt` (Nuxt 4, Nitro + Vite, built & served) · `three-app` (live WebGL) · `scss` · `hmr` · `vite-build` (production build) |
 | **Full-stack & data** | `html+express+sqlite` · `vite+react+express+sqlite` / `vite+vue+express+sqlite` (front-end + Express/SQLite across two worker threads) · `sqlite-wasm` · `snapshot-persistence` · `workspace-export` |
+
+Every preview example shares the same browser chrome: a **fullscreen toggle**
+(maximize the iframe to fill the viewport, Esc or the button to return) and a
+**black pre-load background** so there's no white flash before the app paints.
 
 Build the bundle, then serve the gallery:
 

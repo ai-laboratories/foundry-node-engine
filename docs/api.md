@@ -235,9 +235,11 @@ fp.on("preview-message", (d) => console.log("preview:", d));
 
 ## 5. Running a framework dev server (worker-spawn, P14c)
 
-A Vite + React/Vue dev server must run on **its own thread** (not in-process —
+A Vite + React/Vue/Svelte dev server must run on **its own thread** (not in-process —
 the optimizer + server would contend with the page and churn "504 Outdated
-Optimize Dep"):
+Optimize Dep"). The same flow drives the `react`, `vue`, `svelte`,
+`react-vite-tailwind-radix-shadcn`, `react-vite-material-ui` and `nuxt` examples —
+each just installs a different stack:
 
 ```ts
 const fp = await FoundryNodeEngine.boot({
@@ -281,15 +283,29 @@ file watcher drives **HMR** over the bridged WebSocket.
 A complete, runnable version of this flow lives in the standalone repo's
 `examples/lib/framework-harness.js` (react / vue / react-vite-tailwind-radix-shadcn).
 
-### Styling: Tailwind, PostCSS, Radix + shadcn
+### Styling & component libraries (Tailwind · Radix · shadcn · MUI · Svelte)
 
-CSS toolchains run **on-device** too — nothing native is in the path. A Vite dev
-server picks up `postcss.config.js` and runs its plugins over your CSS inside the
-worker, so **Tailwind v3** (its JIT is 100% JavaScript) + **autoprefixer**
-generate utilities live in the tab. Radix UI and the shadcn/ui stack
-(`class-variance-authority` + `clsx` + `tailwind-merge`) are pure React/JS, so
-they `npm install` and compile the same way — `fp.install([...])` then spawn the
-dev server exactly as above.
+CSS toolchains run **on-device** too — nothing native is in the path. Three
+styling models all work, each proven by a runnable example:
+
+| Model | Stack | Runs because… | Example |
+|---|---|---|---|
+| **Utility CSS / PostCSS** | Tailwind v3 + autoprefixer | Tailwind's JIT is 100% JS; Vite runs `postcss.config.js` in the worker | `react-vite-tailwind-radix-shadcn` |
+| **Headless + tokens** | Radix UI + shadcn/ui (`class-variance-authority` + `clsx` + `tailwind-merge`) | pure React/JS; classes resolve to the same Tailwind pipeline | `react-vite-tailwind-radix-shadcn` |
+| **CSS-in-JS** | Material UI + Emotion | pure JS; Emotion injects `<style>` at runtime **in the browser** — the engine only resolves + bundles it | `react-vite-material-ui` |
+| **Compiler SFCs** | Svelte 5 (scoped `<style>`) | `svelte/compiler` is 100% JS; `vite-plugin-svelte` transforms `.svelte` in the worker | `svelte` |
+
+A Vite dev server picks up `postcss.config.js` and runs its plugins over your CSS
+inside the worker, so **Tailwind v3** + **autoprefixer** generate utilities live
+in the tab. Radix UI and the shadcn/ui stack are pure React/JS, so they
+`npm install` and compile the same way — `fp.install([...])` then spawn the dev
+server exactly as above.
+
+> **MUI / Emotion:** install `@mui/material @emotion/react @emotion/styled`, no
+> PostCSS config needed — Emotion is CSS-in-JS and paints in the browser iframe (a
+> DOM is present there). **Svelte:** install `svelte @sveltejs/vite-plugin-svelte@^6`
+> (the `@6` line peers on Vite 7) and add a stock `vite.config.js` with the svelte
+> plugin.
 
 ```js
 // postcss.config.js — Vite auto-loads this. Point Tailwind at its config
@@ -313,13 +329,14 @@ module.exports = { content: ["/app/index.html", "/app/src/**/*.{js,jsx}"] };
 > tokens (`hsl(var(--token))`) you declare in your CSS `:root`.
 
 Vite discovers the config through `postcss-load-config`, which loads it (and each
-plugin) via dynamic `import()`. The engine returns a Node-shaped module namespace
-from `import()` (`.default` === the module's exports), so plugin resolution works
-the same as under Node — no shimming required.
+plugin) via dynamic `import()`. The engine returns a **Node-shaped Module namespace**
+from `import()` — `.default` is the module's `module.exports`, plus the named
+exports — so plugin resolution works the same as under Node, no shimming required.
+(Before this interop landed, `.default` came back undefined and `postcss-load-config`
+loaded zero plugins, so Tailwind silently produced no utilities.)
 
-Runnable: `examples/react-vite-tailwind-radix-shadcn` — a pure-Tailwind layout
-plus 10 pure-Tailwind, 10 Radix UI and 10 shadcn/ui components, all compiled
-in-tab.
+Runnable: `examples/react-vite-tailwind-radix-shadcn` (Tailwind + Radix + shadcn),
+`examples/react-vite-material-ui` (MUI + Emotion), `examples/svelte` (Svelte 5).
 
 ### Multiple servers / multiple workers
 

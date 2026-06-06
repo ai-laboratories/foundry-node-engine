@@ -3,7 +3,57 @@
 Notable engine changes. The package is pre-1.0 (currently `0.1.2`), so this
 tracks work by theme rather than released versions. Newest first.
 
-## Unreleased
+## Unreleased — UI-framework matrix, styling pipelines & terminal networking
+
+This cycle broadened what compiles and renders on-device: a **styled-component
+matrix** (Tailwind v3, Radix UI, shadcn/ui, Material UI + Emotion), a **Svelte 5**
+dev server, and a **terminal that does real networking** (ping any website, plus a
+spawned Express worker reached through the engine). One engine correctness fix
+underneath made the CSS-in-JS / PostCSS toolchains load their plugins the way Node
+does.
+
+### Added
+
+- **`TerminalSession.registerCommand(name, handler)` / `registerCommands({…})`.**
+  Add custom commands to a terminal session's shell. They compose with the
+  built-ins (pipes `|`, redirects `> <`, `$(...)`) exactly like native commands,
+  and the handler may be **async** — so a command can `await` a `fetch` or
+  `fp.request` (`src/sdk/terminal.ts`). This is what the `terminal` example's new
+  `ping` command is built on.
+
+### Fixed
+
+- **Dynamic `import()` now yields a Node-shaped Module namespace.** The engine
+  runs everything as CommonJS; `import(x)` used to resolve to the raw
+  `module.exports`, leaving `.default` undefined. It now returns
+  `{ …namedExports, default: module.exports }` — exactly Node's CJS→ESM interop —
+  so consumers that read `.default` work. The visible casualty was Vite's
+  `postcss-load-config`, whose `.js`/`.cjs` loader does `(await import(cfg)).default`:
+  with the old shape it loaded **zero** PostCSS plugins, so Tailwind never ran and a
+  Tailwind/MUI app rendered unstyled. Guarded by
+  `src/dynamic-import-namespace.test.ts` (`src/script-engine.ts` `toDynamicImportNamespace`,
+  `src/syntax-transforms.ts`).
+
+### Examples
+
+- **New framework + styling demos.** `react-vite-tailwind-radix-shadcn` (a
+  pure-Tailwind layout + 10 pure-Tailwind, 10 Radix UI and 10 shadcn/ui
+  components), `react-vite-material-ui` (a dark page built entirely with Material
+  UI + Emotion), and `svelte` (Svelte 5 runes, bindings and scoped styles). Each
+  installs its real npm stack in-tab and compiles on-device; `vite-plugin-svelte@6`
+  is the line that peers on Vite 7.
+- **`terminal` gains `ping`.** Ping any website over HTTP (`fetch`, reachability +
+  latency), or a real **Express server spawned on its own worker thread**
+  (`fp.spawn`), reached through the engine via `fp.request(port, { path })` at an
+  API endpoint.
+- **Preview chrome.** Every preview iframe gets a **fullscreen toggle** (CSS
+  maximize + best-effort native Fullscreen API, Esc to exit) and a **black
+  pre-load background** (no white flash before content paints), both in the shared
+  example shell (`examples/lib/shell.js`, `examples/lib/theme.css`).
+
+---
+
+## Unreleased — Nuxt 4 bring-up & module-system hardening
 
 This cycle was driven by getting the heaviest real-world target — a full **Nuxt 4**
 app (Nitro + Vite) — to build and serve entirely in the browser, plus the
