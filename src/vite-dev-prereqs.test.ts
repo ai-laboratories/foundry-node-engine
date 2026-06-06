@@ -64,8 +64,9 @@ describe("fs.realpathSync.native", () => {
 // syntax-transforms test harness — __fp_require is the injected require name).
 function runMixed(cjs: string): Record<string, unknown> {
   const module = { exports: {} as Record<string, unknown> };
-  const fn = new Function("__fp_require", "require", "module", "exports", "__import_meta", cjs);
+  const fn = new Function("__fp_require", "__fp_import", "require", "module", "exports", "__import_meta", cjs);
   const req = () => ({});
-  fn(req, req, module, module.exports, { url: "file:///test.js" });
+  const imp = (id: string) => Promise.resolve(req());
+  fn(req, imp, req, module, module.exports, { url: "file:///test.js" });
   return module.exports;
 }

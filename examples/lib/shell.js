@@ -106,7 +106,7 @@ export function mountShell(opts = {}) {
   const statusEl = statusWrap.querySelector("#status");
 
   // ── content ─────────────────────────────────────────────────────────
-  let outEl = null, logEl = null, previewEl = null, addrEl = null, contentEl = null, toolbarEl = null;
+  let outEl = null, logEl = null, previewEl = null, addrEl = null, contentEl = null, toolbarEl = null, toggleFullscreen = null;
 
   if (layout === "console") {
     outEl = el("div");
@@ -118,16 +118,54 @@ export function mountShell(opts = {}) {
     app.appendChild(toolbarEl);
 
     const browser = el("div", "ff-browser" + (previewDark ? " is-dark" : ""));
-    browser.appendChild(
-      el("div", "ff-browser-bar", `<div class="ff-dots"><i></i><i></i><i></i></div><div class="ff-addr" id="ff-addr">${addr}</div>`),
+    // The chrome bar carries the address pill + a fullscreen toggle. Two icons
+    // (enter / exit corners) swap via the `.is-fullscreen` class on .ff-browser.
+    const bar = el(
+      "div",
+      "ff-browser-bar",
+      `<div class="ff-addr" id="ff-addr">${addr}</div>
+       <button type="button" class="ff-fs-btn" id="ff-fs" title="Fullscreen preview" aria-label="Fullscreen preview">
+         <svg class="ff-fs-ic ff-fs-enter" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+         <svg class="ff-fs-ic ff-fs-exit" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+         <span class="ff-fs-label">Fullscreen</span>
+       </button>`,
     );
+    browser.appendChild(bar);
     previewEl = el("iframe");
     previewEl.id = "preview";
     previewEl.title = "preview";
+    previewEl.setAttribute("allow", "fullscreen");
+    previewEl.setAttribute("allowfullscreen", ""); // let previewed apps go fullscreen too
     if (previewHeight) previewEl.style.height = previewHeight + "px";
     browser.appendChild(previewEl);
     app.appendChild(browser);
     addrEl = browser.querySelector("#ff-addr");
+
+    // Fullscreen: maximize the preview to fill the viewport via a CSS class, with
+    // a best-effort native Fullscreen API on top (falls back to the CSS maximize
+    // if the API is unavailable/denied). Esc or the same button returns to size.
+    const fsBtn = bar.querySelector("#ff-fs");
+    const fsLabel = fsBtn.querySelector(".ff-fs-label");
+    const isFs = () => browser.classList.contains("is-fullscreen");
+    const enterFs = () => {
+      browser.classList.add("is-fullscreen");
+      document.body.classList.add("ff-fs-active");
+      fsBtn.title = "Exit fullscreen (Esc)";
+      if (fsLabel) fsLabel.textContent = "Exit";
+      browser.requestFullscreen?.().catch(() => {}); // best-effort; CSS maximize already applied
+    };
+    const exitFs = () => {
+      browser.classList.remove("is-fullscreen");
+      document.body.classList.remove("ff-fs-active");
+      fsBtn.title = "Fullscreen preview";
+      if (fsLabel) fsLabel.textContent = "Fullscreen";
+      if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    };
+    toggleFullscreen = () => (isFs() ? exitFs() : enterFs());
+    fsBtn.addEventListener("click", toggleFullscreen);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && isFs()) exitFs(); });
+    // Native fullscreen exited (e.g. via the browser's own Esc) → drop the class.
+    document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && isFs()) exitFs(); });
 
     const panel = el("div", "ff-panel");
     panel.style.marginTop = "14px";
@@ -165,5 +203,5 @@ export function mountShell(opts = {}) {
   };
   const setAddr = (url) => { if (addrEl) addrEl.textContent = url; };
 
-  return { app, log, setStatus, setAddr, statusEl, logEl, outEl, previewEl, contentEl, toolbarEl };
+  return { app, log, setStatus, setAddr, statusEl, logEl, outEl, previewEl, contentEl, toolbarEl, toggleFullscreen };
 }

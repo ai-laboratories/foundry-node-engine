@@ -97,6 +97,28 @@ export interface EngineOptions {
 // File extensions tried, in order, when a specifier has none.
 const EXTENSIONS = [".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".json"];
 
+/**
+ * Shape the result of a dynamic `import()` like Node's Module namespace.
+ *
+ * The engine runs everything as CommonJS, so a loaded module hands back its
+ * `module.exports`. Native `import()` of that same module would instead yield a
+ * namespace object: `.default` is the whole `module.exports`, *plus* the module's
+ * named exports. Returning the raw exports (the old behaviour) left `.default`
+ * undefined, which silently breaks consumers that read it — most visibly
+ * `postcss-load-config`, whose `.js`/`.cjs` config + plugin loader does
+ * `(await import(file)).default` (Vite's PostCSS pipeline → Tailwind never ran).
+ *
+ * A module already carrying `__esModule` (esmToCjs output, or transpiled CJS)
+ * already exposes a correct `.default`, so it's returned untouched. Otherwise we
+ * build `{ ...exports, default: exports }`: every key the old shape exposed, plus
+ * the interop default — so both `m.named` and `m.default` resolve as in Node.
+ */
+function toDynamicImportNamespace(exports: unknown): unknown {
+  if (exports != null && (exports as { __esModule?: unknown }).__esModule) return exports;
+  if (exports === null || (typeof exports !== "object" && typeof exports !== "function")) return { default: exports };
+  return Object.assign({}, exports as object, { default: exports });
+}
+
 export class ScriptEngine {
   private vol: MemoryVolume;
   private opts: EngineOptions;
@@ -656,6 +678,9 @@ export class ScriptEngine {
     // redeclares at top level (require/__filename/… or a global like `Buffer`),
     // which would otherwise throw "Identifier 'x' has already been declared".
     const shadowed = topLevelDeclaredNames(code);
+    // ESM imports (static + dynamic) resolve under the `import` condition; the CJS
+    // `require` above resolves under `require`.
+    const importRequire = this.makeRequire(dir, /* requireCond */ false);
     const candidates: Array<[string, unknown]> = [
       ["exports", module.exports],
       ["require", require],
@@ -664,9 +689,13 @@ export class ScriptEngine {
       ["__dirname", dir],
       ["process", this.process],
       ["__import_meta", importMeta],
-      // ESM imports (static + dynamic, emitted by esmToCjs as __fp_require) match
-      // the `import` condition; the CJS `require` above matches `require`.
-      ["__fp_require", this.makeRequire(dir, /* requireCond */ false)],
+      // Static `import x from …` (emitted by esmToCjs as a __fp_require call).
+      ["__fp_require", importRequire],
+      // Dynamic `import(x)` → load via the engine, then shape the result like a
+      // Node Module namespace (`.default` === exports) so consumers reading
+      // `.default` work. The `new Promise` executor turns a synchronous resolve
+      // failure into a rejection (Node's `import()` rejects, never throws sync).
+      ["__fp_import", (spec: string) => new Promise((res) => res(importRequire(spec))).then(toDynamicImportNamespace)],
       ...[...this.globals.entries()],
     ];
     const params = candidates.filter(([name]) => !shadowed.has(name));

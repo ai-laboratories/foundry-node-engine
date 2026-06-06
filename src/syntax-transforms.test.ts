@@ -12,8 +12,12 @@ import { esmToCjs, isEsModule, hasTopLevelAwait } from "@/syntax-transforms";
 // stub is bound to that name (and `require` too, for completeness).
 function runCjs(cjs: string, requireFn: (id: string) => unknown = () => ({})): unknown {
   const module = { exports: {} as Record<string, unknown> };
-  const fn = new Function("__fp_require", "require", "module", "exports", "__import_meta", cjs);
-  fn(requireFn, requireFn, module, module.exports, { url: "file:///test.js" });
+  // `__fp_import` is what dynamic `import(x)` lowers to (the engine applies a
+  // Node-namespace interop on top; here it's a thin promise of the loaded
+  // exports — this suite tests the transform's routing, not the interop shape).
+  const fpImport = (id: string) => Promise.resolve(requireFn(id));
+  const fn = new Function("__fp_require", "__fp_import", "require", "module", "exports", "__import_meta", cjs);
+  fn(requireFn, fpImport, requireFn, module, module.exports, { url: "file:///test.js" });
   return module.exports;
 }
 

@@ -16,7 +16,7 @@
  *   - export default / named decl / re-export / export-all / export-from
  *   - live bindings for `let`/`var` exports (getter on `exports`)
  *   - hoisted `exports.fn = fn` for function decls (circular-import safety)
- *   - dynamic `import(x)` -> `Promise.resolve(__fp_require(x))`
+ *   - dynamic `import(x)` -> `__fp_import(x)` (engine loader + ESM-namespace interop)
  *   - `import.meta` -> the `__import_meta` the CJS wrapper injects
  */
 
@@ -385,10 +385,13 @@ function collectExportNamed(node: AstNode, patches: Patch[], hoisted: string[], 
 function collectDynamicPatches(ast: AstNode, patches: Patch[]): void {
   walk(ast, (n) => {
     if (n.type === "ImportExpression") {
-      // import(x) -> Promise.resolve(__fp_require(x)) (CJS-world equivalent).
+      // import(x) -> __fp_import(x): the engine loader + ESM-namespace interop, so
+      // the resolved value is a Module namespace (`.default` === the CJS exports,
+      // plus the named keys) rather than the raw `module.exports`. Matching Node's
+      // shape matters for consumers like postcss-load-config that read `.default`.
       const src = n.source as AstNode;
-      patches.push([n.start, src.start, "Promise.resolve(__fp_require("]);
-      patches.push([src.end, n.end, "))"]);
+      patches.push([n.start, src.start, "__fp_import("]);
+      patches.push([src.end, n.end, ")"]);
     } else if (n.type === "MetaProperty" && (n.meta as AstNode)?.name === "import" && (n.property as AstNode)?.name === "meta") {
       // import.meta -> the object the CJS wrapper injects (has .url).
       patches.push([n.start, n.end, "__import_meta"]);

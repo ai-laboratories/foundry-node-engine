@@ -1,6 +1,6 @@
 // framework-harness, shared driver for the framework dev-server examples.
 // ========================================================================
-// react / vue / shadcn (+ nuxt long-pole) all follow the same flow: boot FNE,
+// react / vue / react-vite-tailwind-radix-shadcn (+ nuxt long-pole) all follow the same flow: boot FNE,
 // npm-install the framework into the in-tab VFS, then SPAWN the dev server in a
 // worker (`fp.spawn('node', [entry])`) so it runs on its own thread, never
 // blocking the page.

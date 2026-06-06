@@ -1,8 +1,0 @@
-/* Tailwind's three layers. `base` is the preflight reset + element defaults;
-   `components` and `utilities` carry the classes the JIT generates from the
-   `content` files. The dark page background + font live in index.html's inline
-   <style> (copied verbatim from the React example), so this file stays minimal —
-   every component style is a Tailwind utility class in App.jsx. */
-@tailwind base;
-@tailwind components;
-@tailwind utilities;

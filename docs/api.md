@@ -279,7 +279,47 @@ file watcher drives **HMR** over the bridged WebSocket.
 > the HMR port loads a `426 Upgrade Required`.
 
 A complete, runnable version of this flow lives in the standalone repo's
-`examples/lib/framework-harness.js` (react / vue / shadcn).
+`examples/lib/framework-harness.js` (react / vue / react-vite-tailwind-radix-shadcn).
+
+### Styling: Tailwind, PostCSS, Radix + shadcn
+
+CSS toolchains run **on-device** too — nothing native is in the path. A Vite dev
+server picks up `postcss.config.js` and runs its plugins over your CSS inside the
+worker, so **Tailwind v3** (its JIT is 100% JavaScript) + **autoprefixer**
+generate utilities live in the tab. Radix UI and the shadcn/ui stack
+(`class-variance-authority` + `clsx` + `tailwind-merge`) are pure React/JS, so
+they `npm install` and compile the same way — `fp.install([...])` then spawn the
+dev server exactly as above.
+
+```js
+// postcss.config.js — Vite auto-loads this. Point Tailwind at its config
+// EXPLICITLY: the runtime's cwd-based auto-resolution doesn't discover a config
+// file inside the VFS.
+export default {
+  plugins: {
+    tailwindcss: { config: "/app/tailwind.config.cjs" },
+    autoprefixer: {},
+  },
+};
+
+// tailwind.config.cjs — content globs are ABSOLUTE VFS paths; the JIT scans them
+// for class names and emits only the utilities you actually use.
+module.exports = { content: ["/app/index.html", "/app/src/**/*.{js,jsx}"] };
+```
+
+> **Use Tailwind v3, not v4.** v4's Oxide scanner + lightningcss are native (wasm)
+> modules; v3 is pure JS, so the whole PostCSS pipeline runs in the engine. shadcn
+> components are *copied* into `src/` (not installed) and reference the design
+> tokens (`hsl(var(--token))`) you declare in your CSS `:root`.
+
+Vite discovers the config through `postcss-load-config`, which loads it (and each
+plugin) via dynamic `import()`. The engine returns a Node-shaped module namespace
+from `import()` (`.default` === the module's exports), so plugin resolution works
+the same as under Node — no shimming required.
+
+Runnable: `examples/react-vite-tailwind-radix-shadcn` — a pure-Tailwind layout
+plus 10 pure-Tailwind, 10 Radix UI and 10 shadcn/ui components, all compiled
+in-tab.
 
 ### Multiple servers / multiple workers
 
