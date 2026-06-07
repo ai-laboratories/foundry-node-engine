@@ -40,6 +40,7 @@ export const makeSharedMemory = (memMiB: number): WebAssembly.Memory =>
 interface CoreExports {
   memory: WebAssembly.Memory;
   init(memMiB: number): void;
+  initHart(hartId: number): void;
   setReg(i: number, v: bigint): void;
   getReg(i: number): bigint;
   setPc(v: bigint): void;
@@ -157,6 +158,14 @@ export class WasmRv64 {
   }
 
   /** Allocate `memMiB` of guest RAM (grows the wasm memory) and reset the hart. */
+  /** Per-hart init for a SECONDARY hart (M5c) — adopts the shared memory, sets `hartId` +
+   *  its register/TLB bases, resets them. Does NOT re-init the shared state. */
+  initHart(hartId: number): void {
+    this.ex.initHart(hartId);
+    this.mem = new Uint8Array(this.memory.buffer);
+    this.ramBase = this.ex.ramBaseAddr();
+    this.dramBase = this.ex.dramBaseAddr();
+  }
   init(memMiB: number): void {
     this.ex.init(memMiB);
     this.mem = new Uint8Array(this.memory.buffer); // the VM's shared guest RAM

@@ -35,8 +35,20 @@ let DRAM_END: u64 = 0;
 @inline function inDram(pa: u64): bool { return pa >= DRAM_BASE && pa < DRAM_END; }
 
 // ---- architectural state ----
-let X = new StaticArray<u64>(32);
-let F = new StaticArray<u64>(32);
+// M5c.1: the integer/FP registers + the Sv39 TLB live in a PER-HART region of the shared
+// memory (they'd be heap StaticArrays = same address across instances → harts would share
+// them). Keyed by a per-instance `hartId`; the region sits below RAM_BASE, after the device
+// control block. Up to ~4 harts fit before RAM_BASE (0x100000). CSRs/pc/priv are scalar
+// `let` globals → per-instance for free. See docs/os-engine-M5.md §2.1.
+const PERHART_BASE: usize = 0xb0000;
+const PERHART_STRIDE: usize = 0x11000; // X(0x100)+F(0x100)+tlbKey(0x8000)+tlbVal(0x8000)
+let hartId: i32 = 0;
+let xBase: usize = 0, fBase: usize = 0, tlbKeyBase: usize = 0, tlbValBase: usize = 0;
+function setHartBases(hid: i32): void {
+  hartId = hid;
+  let b = PERHART_BASE + <usize>hid * PERHART_STRIDE;
+  xBase = b; fBase = b + 0x100; tlbKeyBase = b + 0x200; tlbValBase = b + 0x8200;
+}
 let pc: u64 = 0;
 let nextPc: u64 = 0;
 let priv: i32 = 3;           // M=3, S=1, U=0
@@ -77,8 +89,10 @@ const I_S_SOFT = 1, I_M_SOFT = 3, I_S_TIMER = 5, I_M_TIMER = 7, I_S_EXT = 9, I_M
 const ACC_R = 0, ACC_W = 1, ACC_X = 2;
 
 // ---- register helpers ----
-@inline function getX(i: i32): u64 { return i == 0 ? 0 : X[i]; }
-@inline function setX(i: i32, v: u64): void { if (i != 0) X[i] = v; }
+@inline function getX(i: i32): u64 { return i == 0 ? 0 : load<u64>(xBase + (<usize>i << 3)); }
+@inline function setX(i: i32, v: u64): void { if (i != 0) store<u64>(xBase + (<usize>i << 3), v); }
+@inline function getF(i: i32): u64 { return load<u64>(fBase + (<usize>i << 3)); }
+@inline function setF(i: i32, v: u64): void { store<u64>(fBase + (<usize>i << 3), v); }
 @inline function sext(val: u64, bits: u32): u64 { let m: u64 = <u64>1 << (bits - 1); return ((val & ((<u64>1 << bits) - 1)) ^ m) - m; }
 @inline function trap(cause: i32, tval: u64): void { trapped = true; trapCause = cause; trapTval = tval; }
 @inline function markFp(): void { mstatus |= MSTATUS_FS; }
@@ -87,10 +101,13 @@ const ACC_R = 0, ACC_W = 1, ACC_X = 2;
 // MMU (Sv39) + a direct-mapped TLB
 // ===================================================================
 const TLB_BITS = 12; const TLB_SIZE = 1 << TLB_BITS; const TLB_MASK = TLB_SIZE - 1;
-let tlbKey = new StaticArray<u64>(TLB_SIZE);
-let tlbVal = new StaticArray<u64>(TLB_SIZE);
+// per-hart TLB in the shared region (tlbKeyBase/tlbValBase set by setHartBases)
+@inline function tlbKeyAt(i: i32): u64 { return load<u64>(tlbKeyBase + (<usize>i << 3)); }
+@inline function setTlbKey(i: i32, v: u64): void { store<u64>(tlbKeyBase + (<usize>i << 3), v); }
+@inline function tlbValAt(i: i32): u64 { return load<u64>(tlbValBase + (<usize>i << 3)); }
+@inline function setTlbVal(i: i32, v: u64): void { store<u64>(tlbValBase + (<usize>i << 3), v); }
 const TLB_EMPTY: u64 = 0xffffffffffffffff;
-function flushTlb(): void { for (let i = 0; i < TLB_SIZE; i++) tlbKey[i] = TLB_EMPTY; }
+function flushTlb(): void { for (let i = 0; i < TLB_SIZE; i++) setTlbKey(i, TLB_EMPTY); }
 
 @inline function effPriv(forData: bool): i32 {
   if (forData && (mstatus & MSTATUS_MPRV) != 0) return <i32>((mstatus & MSTATUS_MPP) >> 11);
@@ -141,10 +158,10 @@ function translate(vaddr: u64, acc: i32): u64 {
   let mxr: u64 = (mstatus & MSTATUS_MXR) != 0 ? 1 : 0;
   let key = ((vaddr >> 12) << 6) | (<u64>acc << 4) | (<u64>ep << 2) | (sum << 1) | mxr;
   let idx = <i32>(key & TLB_MASK);
-  if (tlbKey[idx] == key) return tlbVal[idx] | (vaddr & 0xfff);
+  if (tlbKeyAt(idx) == key) return tlbValAt(idx) | (vaddr & 0xfff);
   let phys = walkSv39(vaddr, acc, ep);
   if (trapped) return 0;
-  tlbKey[idx] = key; tlbVal[idx] = phys & ~<u64>0xfff;
+  setTlbKey(idx, key); setTlbVal(idx, phys & ~<u64>0xfff);
   return phys;
 }
 
@@ -700,10 +717,10 @@ export function p9RespPtr(): i32 { return <i32>P9_RESP_BUF; }
 // ===================================================================
 // FPU helpers
 // ===================================================================
-@inline function rs1f(i: i32): f64 { let v = F[i]; return (v >> 32) == 0xffffffff ? <f64>reinterpret<f32>(<i32>(v & MASK32)) : NaN; }
-@inline function rdf(i: i32): f64 { return reinterpret<f64>(F[i]); }
-@inline function ws(i: i32, x: f64): void { F[i] = 0xffffffff00000000 | <u64>(<u32>reinterpret<i32>(<f32>x)); }
-@inline function wd(i: i32, x: f64): void { F[i] = reinterpret<i64>(x); }
+@inline function rs1f(i: i32): f64 { let v = getF(i); return (v >> 32) == 0xffffffff ? <f64>reinterpret<f32>(<i32>(v & MASK32)) : NaN; }
+@inline function rdf(i: i32): f64 { return reinterpret<f64>(getF(i)); }
+@inline function ws(i: i32, x: f64): void { setF(i, 0xffffffff00000000 | <u64>(<u32>reinterpret<i32>(<f32>x))); }
+@inline function wd(i: i32, x: f64): void { setF(i, reinterpret<i64>(x)); }
 
 // ===================================================================
 // Compressed expansion (RV64C)
@@ -813,8 +830,8 @@ function execute(insn: u32): void {
     case 0x0f: return;
     case 0x73: doSystem(insn, f3, rd, rs1); return;
     case 0x2f: doAmo(insn, f3, f7, rd, rs1, rs2); return;
-    case 0x07: { let addr = getX(rs1) + iImm(insn); let dbl = f3 == 3; let v = memLoad(addr, dbl ? 8 : 4); if (trapped) return; F[rd] = dbl ? v : (0xffffffff00000000 | (v & MASK32)); markFp(); return; }
-    case 0x27: { let addr = getX(rs1) + sImm(insn); let dbl = f3 == 3; memStore(addr, dbl ? 8 : 4, dbl ? F[rs2] : (F[rs2] & MASK32)); return; }
+    case 0x07: { let addr = getX(rs1) + iImm(insn); let dbl = f3 == 3; let v = memLoad(addr, dbl ? 8 : 4); if (trapped) return; setF(rd, dbl ? v : (0xffffffff00000000 | (v & MASK32))); markFp(); return; }
+    case 0x27: { let addr = getX(rs1) + sImm(insn); let dbl = f3 == 3; memStore(addr, dbl ? 8 : 4, dbl ? getF(rs2) : (getF(rs2) & MASK32)); return; }
     case 0x53: fpOp(insn, rd, f3, rs1, rs2, f7); return;
     case 0x43: fma(insn, 0); markFp(); return;
     case 0x47: fma(insn, 1); markFp(); return;
@@ -1009,15 +1026,15 @@ function fpOp(insn: u32, rd: u32, f3: u32, rs1: u32, rs2: u32, f7: u32): void {
     case 0x50: case 0x51: { let a = D ? rdf(rs1) : rs1f(rs1), b = D ? rdf(rs2) : rs1f(rs2); let r = f3 == 0 ? a <= b : f3 == 1 ? a < b : a == b; setX(rd, r ? 1 : 0); return; }
     case 0x60: case 0x61: fcvtToInt(rd, rs1, rs2, D); return;
     case 0x68: case 0x69: fcvtFromInt(rd, rs1, rs2, D); markFp(); return;
-    case 0x70: case 0x71: if (f3 == 0) setX(rd, D ? F[rs1] : sext(F[rs1] & MASK32, 32)); else setX(rd, fclass(rs1, D)); return;
-    case 0x78: F[rd] = 0xffffffff00000000 | (getX(rs1) & MASK32); markFp(); return;
-    case 0x79: F[rd] = getX(rs1); markFp(); return;
+    case 0x70: case 0x71: if (f3 == 0) setX(rd, D ? getF(rs1) : sext(getF(rs1) & MASK32, 32)); else setX(rd, fclass(rs1, D)); return;
+    case 0x78: setF(rd, 0xffffffff00000000 | (getX(rs1) & MASK32)); markFp(); return;
+    case 0x79: setF(rd, getX(rs1)); markFp(); return;
     default: trap(C_ILLEGAL, insn);
   }
 }
 function fsgnj(rd: u32, rs1: u32, rs2: u32, f3: u32, D: bool): void {
-  if (D) { let a = F[rs1]; let sg = F[rs2] & (<u64>1 << 63); let s = f3 == 0 ? sg : f3 == 1 ? sg ^ (<u64>1 << 63) : (a ^ F[rs2]) & (<u64>1 << 63); F[rd] = (a & ~(<u64>1 << 63)) | s; }
-  else { let a = F[rs1] & MASK32, b = F[rs2] & MASK32; let sg = b & 0x80000000; let s = f3 == 0 ? sg : f3 == 1 ? sg ^ 0x80000000 : (a ^ b) & 0x80000000; F[rd] = 0xffffffff00000000 | ((a & 0x7fffffff) | s); }
+  if (D) { let a = getF(rs1); let sg = getF(rs2) & (<u64>1 << 63); let s = f3 == 0 ? sg : f3 == 1 ? sg ^ (<u64>1 << 63) : (a ^ getF(rs2)) & (<u64>1 << 63); setF(rd, (a & ~(<u64>1 << 63)) | s); }
+  else { let a = getF(rs1) & MASK32, b = getF(rs2) & MASK32; let sg = b & 0x80000000; let s = f3 == 0 ? sg : f3 == 1 ? sg ^ 0x80000000 : (a ^ b) & 0x80000000; setF(rd, 0xffffffff00000000 | ((a & 0x7fffffff) | s)); }
 }
 function fminmax(rd: u32, rs1: u32, rs2: u32, f3: u32, D: bool): void {
   let a = D ? rdf(rs1) : rs1f(rs1), b = D ? rdf(rs2) : rs1f(rs2); let r: f64;
@@ -1042,7 +1059,7 @@ function fcvtFromInt(rd: u32, rs1: u32, rs2: u32, D: bool): void {
   if (D) wd(rd, num); else ws(rd, <f32>num);
 }
 function fclass(rs1: u32, D: bool): u64 {
-  let x = D ? rdf(rs1) : rs1f(rs1); let bitsv = D ? F[rs1] : (F[rs1] & MASK32);
+  let x = D ? rdf(rs1) : rs1f(rs1); let bitsv = D ? getF(rs1) : (getF(rs1) & MASK32);
   let neg = (D ? (bitsv >> 63) : (bitsv >> 31)) & 1;
   if (isNaN(x)) return <u64>1 << 9;
   if (x == 0) return neg ? <u64>1 << 3 : <u64>1 << 4;
@@ -1211,7 +1228,7 @@ function takeInterrupt(): bool {
 @inline function sbiSetTimer(t: u64): void { sbiTimecmp = t; timerArmed = true; softStip = false; }
 function sbiSupported(eid: u64): bool { return eid == 0x10 || eid == 0x54494d45 || eid == 0x735049 || eid == 0x52464e43 || eid == 0x48534d || eid == 0x53525354 || eid == 0x4442434e || eid == 0x00 || eid == 0x01 || eid == 0x02 || eid == 0x08; }
 function handleSbi(): void {
-  let eid = X[17], fid = X[16], a0 = X[10];
+  let eid = getX(17), fid = getX(16), a0 = getX(10);
   let err: u64 = 0, val: u64 = 0;
   if (eid == 0x01) consoleOut(<i32>(a0 & 0xff));
   else if (eid == 0x02) err = rxEmpty() ? <u64>-1 : <u64>rxPop();
@@ -1223,13 +1240,13 @@ function handleSbi(): void {
   else if (eid == 0x53525354) halted = true;
   else if (eid == 0x48534d) { if (fid == 2) val = 0; }
   else if (eid == 0x4442434e) {
-    let a1 = X[11], a2 = X[12];
+    let a1 = getX(11), a2 = getX(12);
     if (fid == 0) { let n = <i32>(a0 & MASK32); let base = (a2 << 32) | (a1 & MASK32); for (let i = 0; i < n; i++) { let c = busLoad(base + i, 1, C_LOAD_ACCESS); consoleOut(<i32>c); } val = a0; }
     else if (fid == 2) consoleOut(<i32>(a0 & 0xff));
   }
   else if (eid == 0x10) { if (fid == 0) val = 0x01000000; else if (fid == 3) val = sbiSupported(a0) ? 1 : 0; }
   else err = <u64>-2;
-  X[10] = err; X[11] = val;
+  setX(10, err); setX(11, val);
 }
 
 // ===================================================================
@@ -1268,18 +1285,26 @@ export function run(maxInsns: u32, ticks: u64): i32 {
 // ===================================================================
 // exports for the JS host
 // ===================================================================
+// init() = the BOOT hart (hartId 0): shared-once init (memory sizing + device defaults)
+// PLUS its own per-hart init. Secondary harts (M5c) call initHart(hid) — per-hart only.
 export function init(memMiB: i32): void {
   RAM_BYTES = <usize>memMiB * 1024 * 1024;
   DRAM_END = DRAM_BASE + RAM_BYTES;
   let need = <i32>((RAM_BASE + RAM_BYTES + 0xffff) >> 16);
   let have = <i32>memory.size();
   if (need > have) memory.grow(need - have);
-  for (let i = 0; i < 32; i++) { X[i] = 0; F[i] = 0; }
   setNetMac(0x52, 0x54, 0x00, 0x12, 0x34, 0x56); // default NIC MAC (control block is zeroed)
+  initHart(0); // hart 0's per-hart state (registers + TLB)
+}
+// Per-hart init: set this instance's `hartId` + register/TLB bases, then reset them.
+// (Shared state — guest RAM, device control block — is NOT touched: it's init'd once by hart 0.)
+export function initHart(hid: i32): void {
+  setHartBases(hid);
+  for (let i = 0; i < 32; i++) { setX(i, 0); setF(i, 0); }
   flushTlb();
 }
-export function setReg(i: i32, v: u64): void { X[i] = v; }
-export function getReg(i: i32): u64 { return X[i]; }
+export function setReg(i: i32, v: u64): void { setX(i, v); }
+export function getReg(i: i32): u64 { return getX(i); }
 export function setPc(v: u64): void { pc = v; }
 export function getPc(): u64 { return pc; }
 export function setPriv(p: i32): void { priv = p; }
@@ -1304,8 +1329,8 @@ export function stateBufPtr(): i32 { return <i32>STATE_BUF; }
 
 export function saveState(): i32 {
   stCur = 0;
-  for (let i = 0; i < 32; i++) wv(X[i]);
-  for (let i = 0; i < 32; i++) wv(F[i]);
+  for (let i = 0; i < 32; i++) wv(getX(i));
+  for (let i = 0; i < 32; i++) wv(getF(i));
   wv(pc); wv(<u64>priv); wv(instretLo);
   wv(mstatus); wv(medeleg); wv(mideleg); wv(mie); wv(mtvec); wv(mscratch); wv(mepc); wv(mcause); wv(mtval); wv(mcounteren);
   wv(stvec); wv(sscratch); wv(sepc); wv(scause); wv(stval); wv(satp); wv(scounteren);
@@ -1332,8 +1357,8 @@ export function saveState(): i32 {
 
 export function loadState(): void {
   stCur = 0;
-  for (let i = 0; i < 32; i++) X[i] = rv();
-  for (let i = 0; i < 32; i++) F[i] = rv();
+  for (let i = 0; i < 32; i++) setX(i, rv());
+  for (let i = 0; i < 32; i++) setF(i, rv());
   pc = rv(); priv = <i32>rv(); instretLo = rv();
   mstatus = rv(); medeleg = rv(); mideleg = rv(); mie = rv(); mtvec = rv(); mscratch = rv(); mepc = rv(); mcause = rv(); mtval = rv(); mcounteren = rv();
   stvec = rv(); sscratch = rv(); sepc = rv(); scause = rv(); stval = rv(); satp = rv(); scounteren = rv();

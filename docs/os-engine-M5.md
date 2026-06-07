@@ -36,21 +36,32 @@ to shared memory (`--sharedMemory --importMemory`) with `atomic.*` builtins.
 ## 2. Architecture
 
 ```
- main thread ── creates shared wasm memory (SAB) ──┐
-   │  spawns N worker threads, gives each: { sharedMemory, hartId }
+ main thread ── creates ONE shared wasm memory (SAB) ──┐
+   │  spawns N workers; each instantiates the module with { sharedMemory, hartId }
    ▼
- worker 0 (hart 0) ─┐                         ┌─ worker 1 (hart 1)
-   own CPU globals  │   ONE shared memory:    │   own CPU globals
-   X/F/pc/CSRs      ├─  guest RAM             ─┤   X/F/pc/CSRs
-   run() loop       │   + device control block │   run() loop
-                    └─  (UART/CLINT/PLIC/virtio)┘
+ worker 0 (hartId 0)           ONE shared memory            worker 1 (hartId 1)
+  per-instance globals: ──┐   guest RAM                 ┌── per-instance globals:
+  pc / priv / CSRs /      ├─  device control block @CTRL ┤  pc / priv / CSRs /
+  fflags / reservation    │   per-hart X/F/TLB:          │  fflags / reservation
+  run() loop              └─  PERHART_BASE + hartId·stride ┘ run() loop
 ```
 
 ### 2.1 Per-hart (private) vs shared state — the crux
 
 - **Per-hart, stays in per-instance AS globals** (each worker instantiates the module →
-  its own globals): `X[32]`, `F[32]`, `pc`, `priv`, **all CSRs**, `fflags/frm`, the
-  **LR/SC reservation**. These are correctly private to each hart for free.
+  its own globals): `pc`, `priv`, **all CSRs** (`mstatus`/`mie`/`satp`/…), `fflags/frm`,
+  the **LR/SC reservation** — these are scalar `let` globals → genuinely per-instance, free.
+
+  > **⚠️ M5c.1 crux (found during M5c scoping — the plan understated this).** `X[32]`,
+  > `F[32]`, and the **TLB** (`tlbKey`/`tlbVal`, 4096 entries each) are **`StaticArray`s,
+  > i.e. heap-allocated in *linear* memory** — not globals. With one shared memory, the
+  > second instance's AS allocator hands them the **same heap addresses** as the first →
+  > the two harts would **share registers + TLB**. So they must move to **per-hart regions
+  > in shared memory** indexed by a per-instance `hartId`: a `PERHART_BASE` with a ~65 KB
+  > stride (`X` 256 B + `F` 256 B + `tlbKey`/`tlbVal` 32 KB each), and `getX/setX/getF/setF`
+  > + the TLB sites read/write `base + hartId*stride + i*8`. `getX/setX` are the hot path,
+  > so verify single-hart byte-identical (`hartId=0`) before adding hart 1 — exactly the
+  > M5a.2 method. (CSRs etc. stay globals — no change.)
 - **Shared, must MOVE from globals into a fixed shared control block in linear memory**
   (atomic loads/stores, a coarse lock for multi-field ops):
   - **UART** (rx ring, IER/LCR/MCR/LSR/scratch, the THR→host path),
@@ -112,8 +123,16 @@ FoundryOsEngine.boot({ backend: "rv64-wasm", vcpus: 2 /* DEFAULT */, … });
 - `vcpus?: number` on `OsBootOptions`/`MachineConfig` — **defaults to 2**; `1` forces
   uniprocessor (the M0–M4 path). Each hart = one Web Worker, so `vcpus` ≤ available
   hardware concurrency is the sensible cap.
-- `OsVmHost` allocates the shared memory and spawns `vcpus` workers; snapshot/restore
-  (M4) capture **all** harts' CPU state + the one shared RAM.
+- **Orchestration (matches the M5c.1 fix).** `OsVmHost` allocates **one** `SharedArrayBuffer`
+  (sized to `memMiB`) and spawns `vcpus` workers; each instantiates the core over that same
+  memory with its **`hartId`** (`0…vcpus-1`). The core's per-hart `X`/`F`/TLB live at
+  `PERHART_BASE + hartId·stride` (so the instances don't collide — §2.1); CSRs/pc/priv are
+  per-instance globals. **Init is split to avoid double-init:** `hartId 0` runs the
+  *shared-once* init (memory layout, the device control block, the default MAC) **and** its
+  per-hart init; `hartId ≥ 1` run **only** their per-hart init (reset *their* X/F/TLB region)
+  then **park** (SBI HSM, §2.4) until `hart_start`.
+- **Snapshot/restore (M4)** capture every hart's per-hart region (X/F/TLB) + its per-instance
+  CSRs **and** the one shared RAM + device control block.
 
 ## 4. Phased delivery
 
@@ -122,17 +141,25 @@ FoundryOsEngine.boot({ backend: "rv64-wasm", vcpus: 2 /* DEFAULT */, … });
 | **M5a.1** ✅ | Compile the core with **shared, imported memory** (`--enable threads --sharedMemory --importMemory`, 2 GiB ceiling); the loader (`wasm-cpu.ts`) creates a per-VM `SharedArrayBuffer` **sized to `memMiB`** and imports it as `env.memory`; the constructor can adopt an externally-provided shared memory (the M5c orchestrator path). | single-hart boot **byte-identical** (814/814 + guarded boot/disk/snapshot); guest RAM is a `SharedArrayBuffer`; physical use ∝ `memMiB` (no 2 GiB waste); snapshots stay transferable. Test: `rv64-shared-memory.test.ts`. |
 | **M5a.2** ✅ | Move **all device + interrupt state** out of AS globals into a shared control block at a fixed linear-memory address (`CTRL = 0xa0000`): an `@unmanaged` `Dev` struct (AS computes field offsets) for scalars + fixed-offset `load/store` helpers for arrays; snapshot stays format-compatible (saveState/loadState just retarget the moved fields). **Done:** **UART · PLIC · virtio-net · virtio-blk · virtio-9p**, each byte-identical (full suite 814/814; net DHCP+distinct-MAC, disk, boot, snapshot all green; 9p device code-verified + probe works). `mtime` deliberately **stays a per-hart global** (touched every instruction; its SMP-coherent shared clock is M5c §2.3 — wall-clock-derived, per-chunk sync, locally cached). | single-hart byte-identical; all device state shareable |
 | **M5b** ✅ | **Real atomics** — `amoLinear()` translates the (aligned, DRAM) atomic address to its linear offset, then **WASM `atomic.*`**: AMO via `atomic.add/xchg/and/or/xor` (+ a `cmpxchg` retry loop for `amomin/max`), and **LR/SC** via `atomic.load` + a reservation `(addr, value)` and **`atomic.cmpxchg`** SC (cross-hart writes are detected by the value compare). Still single-hart → identical results. | **6 direct WASM-core conformance tests** (`rv64-wasm-atomic.test.ts`: add/swap/and/or/xor, signed-min/unsigned-max, lr+sc success+fail) + single-hart Linux boot (every kernel lock = LR/SC or AMO) + full suite **820/820**. |
-| **M5c** | **Second hart**: 2-worker orchestration, SBI HSM bring-up, IPIs, PLIC per-hart contexts, 2-CPU DTB. | **SMP Linux boots** — `nproc` = 2, `smp: Brought up … 2 CPUs`, scheduler runs on both |
+| **M5c.1** ✅ | **Per-hart state → shared memory** (the crux, §2.1): `X`/`F`/TLB moved out of heap `StaticArray`s into per-hart regions at `PERHART_BASE(0xb0000) + hartId·0x11000`; `getX/setX/getF/setF` + the TLB sites read/write `base + i*8` (the base is a per-instance global — perf-neutral); `hartId` global + **split init** (`init()` = hart 0 shared-once + per-hart; **`initHart(hid)`** = per-hart only). `WasmRv64.initHart()` exposes it. | single-hart **byte-identical** (boot 9 s — *faster*; atomic + snapshot green) **and** the **2-instance isolation test** (`rv64-smp-isolation.test.ts`): two cores over one `SharedArrayBuffer` keep **separate registers/TLB** while **sharing guest RAM**. Full suite **822/822**. |
+| **M5c.2–5** | **Second hart**: SBI HSM bring-up (parked hart `Atomics.wait`→`notify`), IPIs (CLINT `msip`), the shared+fast `mtime` clock (§2.3), PLIC per-hart contexts, 2-CPU DTB. | **SMP Linux boots** — `nproc` = 2, `smp: Brought up … 2 CPUs`, scheduler runs on both |
 | **M5d** | **Default 2 vCPUs** + perf: minimise MMIO-lock contention, tune IPI/timer latency. | a parallel workload (`stress -c 2`, `make -j2`) shows **~2× throughput** vs `vcpus:1`; no data races (TSan-style atomic audit) |
 
 ## 5. Risk / honest magnitude
 
-This is **months of focused work, high-risk** — the device-state-to-shared-memory
-refactor touches every device in `asm/rv64.ts`, and shared-memory concurrency is
-undefined behaviour unless every shared access is atomic or lock-guarded. The mitigations:
-M5a/M5b land and are fully verified **single-hart** (no behaviour change) before any
-second hart exists, so we de-risk the refactor and the atomics independently before
-turning on real parallelism in M5c.
+This is **months of focused work, high-risk**, on two fronts:
+1. **The device-state-to-shared-memory refactor** (M5a.2) touches every device in
+   `asm/rv64.ts` — **done & verified.**
+2. **The per-hart-state refactor** (M5c.1, the crux of §2.1) touches the **hottest path** —
+   `getX/setX` / TLB on every instruction. `X`/`F`/TLB are heap `StaticArray`s that would
+   silently collide across instances, so they must move to per-hart shared regions; this
+   must be both **byte-identical and perf-neutral**.
+
+And shared-memory concurrency is undefined behaviour unless every shared access is atomic
+or lock-guarded. **Mitigations:** every refactor (M5a.2 devices, M5b atomics, M5c.1
+per-hart state) lands and is fully verified **single-hart / `hartId=0`** — no behaviour
+change — *before* a second hart exists, so the refactors and the atomics are de-risked
+independently of the concurrency.
 
 ## 6. Other M5 tracks (independent, schedule alongside)
 
