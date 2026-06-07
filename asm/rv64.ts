@@ -49,6 +49,18 @@ function setHartBases(hid: i32): void {
   let b = PERHART_BASE + <usize>hid * PERHART_STRIDE;
   xBase = b; fBase = b + 0x100; tlbKeyBase = b + 0x200; tlbValBase = b + 0x8200;
 }
+// M5c.2: SBI HSM (Hart State Management) — a SHARED per-hart block so hart 0 can start a
+// secondary hart. A secondary hart's worker parks (Atomics.wait on its status word) until
+// hart 0 sets START_PENDING + atomic.notify here. SBI status values: STARTED=0, STOPPED=1,
+// START_PENDING=2. Block @HSM_BASE: status u32@+0, startAddr u64@+8, opaque u64@+16.
+const HSM_BASE: usize = 0xf8000;
+const HSM_STRIDE: usize = 32;
+const HSM_STARTED = 0, HSM_STOPPED = 1, HSM_START_PENDING = 2;
+@inline function hsmStatus(h: i32): i32 { return <i32>atomic.load<u32>(HSM_BASE + <usize>h * HSM_STRIDE); }
+@inline function hsmSetStatus(h: i32, v: i32): void {
+  atomic.store<u32>(HSM_BASE + <usize>h * HSM_STRIDE, <u32>v);
+  atomic.notify(HSM_BASE + <usize>h * HSM_STRIDE, 1); // wake the parked worker (no-op if none)
+}
 let pc: u64 = 0;
 let nextPc: u64 = 0;
 let priv: i32 = 3;           // M=3, S=1, U=0
@@ -1238,7 +1250,19 @@ function handleSbi(): void {
   else if (eid == 0x735049) softSsip = true;
   else if (eid == 0x52464e43) { }
   else if (eid == 0x53525354) halted = true;
-  else if (eid == 0x48534d) { if (fid == 2) val = 0; }
+  else if (eid == 0x48534d) { // HSM
+    if (fid == 0) { // hart_start(a0=hartid, a1=start_addr, a2=opaque)
+      let tgt = <i32>a0;
+      if (tgt >= 0 && tgt < 8 && hsmStatus(tgt) == HSM_STOPPED) {
+        let base = HSM_BASE + <usize>tgt * HSM_STRIDE;
+        store<u64>(base + 8, getX(11)); store<u64>(base + 16, getX(12));
+        hsmSetStatus(tgt, HSM_START_PENDING); // notifies the parked hart
+      } else err = <u64>-6; // SBI_ERR_ALREADY_AVAILABLE
+    } else if (fid == 1) { hsmSetStatus(hartId, HSM_STOPPED); } // hart_stop(self) → run() will yield
+    else if (fid == 2) { val = (a0 >= 0 && a0 < 8) ? <u64>hsmStatus(<i32>a0) : <u64>-3; } // hart_get_status
+    else if (fid == 3) { } // hart_suspend → no-op success
+    else err = <u64>-3;
+  }
   else if (eid == 0x4442434e) {
     let a1 = getX(11), a2 = getX(12);
     if (fid == 0) { let n = <i32>(a0 & MASK32); let base = (a2 << 32) | (a1 & MASK32); for (let i = 0; i < n; i++) { let c = busLoad(base + i, 1, C_LOAD_ACCESS); consoleOut(<i32>c); } val = a0; }
@@ -1268,6 +1292,7 @@ function stepOne(): void {
 }
 
 export function run(maxInsns: u32, ticks: u64): i32 {
+  if (hsmStatus(hartId) != HSM_STARTED) return 0; // STOPPED/parked hart doesn't execute (M5c.2)
   for (let n: u32 = 0; n < maxInsns; n++) {
     mtime += ticks;
     if (timerArmed && mtime >= sbiTimecmp) softStip = true;
@@ -1288,21 +1313,35 @@ export function run(maxInsns: u32, ticks: u64): i32 {
 // init() = the BOOT hart (hartId 0): shared-once init (memory sizing + device defaults)
 // PLUS its own per-hart init. Secondary harts (M5c) call initHart(hid) — per-hart only.
 export function init(memMiB: i32): void {
-  RAM_BYTES = <usize>memMiB * 1024 * 1024;
-  DRAM_END = DRAM_BASE + RAM_BYTES;
-  let need = <i32>((RAM_BASE + RAM_BYTES + 0xffff) >> 16);
+  let bytes = <usize>memMiB * 1024 * 1024;
+  let need = <i32>((RAM_BASE + bytes + 0xffff) >> 16);
   let have = <i32>memory.size();
-  if (need > have) memory.grow(need - have);
-  setNetMac(0x52, 0x54, 0x00, 0x12, 0x34, 0x56); // default NIC MAC (control block is zeroed)
-  initHart(0); // hart 0's per-hart state (registers + TLB)
+  if (need > have) memory.grow(need - have);             // shared: size the guest RAM
+  setNetMac(0x52, 0x54, 0x00, 0x12, 0x34, 0x56);         // shared: default NIC MAC
+  initHart(0, memMiB);                                   // hart 0's per-hart state
 }
-// Per-hart init: set this instance's `hartId` + register/TLB bases, then reset them.
-// (Shared state — guest RAM, device control block — is NOT touched: it's init'd once by hart 0.)
-export function initHart(hid: i32): void {
+// Per-hart init (the memory layout is the same for every hart). Sets `hartId` +
+// register/TLB bases, resets them, marks the hart STARTED (hart 0) or STOPPED (others).
+// Shared state — guest RAM, device control block — is NOT touched (init'd once by hart 0).
+export function initHart(hid: i32, memMiB: i32): void {
+  RAM_BYTES = <usize>memMiB * 1024 * 1024; DRAM_END = DRAM_BASE + RAM_BYTES;
   setHartBases(hid);
   for (let i = 0; i < 32; i++) { setX(i, 0); setF(i, 0); }
   flushTlb();
+  hsmSetStatus(hid, hid == 0 ? HSM_STARTED : HSM_STOPPED);
 }
+// Worker-facing HSM (M5c.2): after the parked worker's Atomics.wait wakes (status went
+// START_PENDING), it calls wakeHart() to begin executing at the SBI-supplied entry.
+export function wakeHart(): void {
+  let base = HSM_BASE + <usize>hartId * HSM_STRIDE;
+  pc = load<u64>(base + 8);
+  setX(10, <u64>hartId);     // a0 = hartid
+  setX(11, load<u64>(base + 16)); // a1 = opaque
+  priv = 1;                  // S-mode
+  hsmSetStatus(hartId, HSM_STARTED);
+}
+export function hartStatus(): i32 { return hsmStatus(hartId); }
+export function hsmStatusOffset(): i32 { return <i32>(HSM_BASE + <usize>hartId * HSM_STRIDE); }
 export function setReg(i: i32, v: u64): void { setX(i, v); }
 export function getReg(i: i32): u64 { return getX(i); }
 export function setPc(v: u64): void { pc = v; }

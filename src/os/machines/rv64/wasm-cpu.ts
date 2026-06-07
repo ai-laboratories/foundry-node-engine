@@ -40,7 +40,10 @@ export const makeSharedMemory = (memMiB: number): WebAssembly.Memory =>
 interface CoreExports {
   memory: WebAssembly.Memory;
   init(memMiB: number): void;
-  initHart(hartId: number): void;
+  initHart(hartId: number, memMiB: number): void;
+  wakeHart(): void;
+  hartStatus(): number;
+  hsmStatusOffset(): number;
   setReg(i: number, v: bigint): void;
   getReg(i: number): bigint;
   setPc(v: bigint): void;
@@ -160,11 +163,24 @@ export class WasmRv64 {
   /** Allocate `memMiB` of guest RAM (grows the wasm memory) and reset the hart. */
   /** Per-hart init for a SECONDARY hart (M5c) — adopts the shared memory, sets `hartId` +
    *  its register/TLB bases, resets them. Does NOT re-init the shared state. */
-  initHart(hartId: number): void {
-    this.ex.initHart(hartId);
+  initHart(hartId: number, memMiB: number): void {
+    this.ex.initHart(hartId, memMiB);
     this.mem = new Uint8Array(this.memory.buffer);
     this.ramBase = this.ex.ramBaseAddr();
     this.dramBase = this.ex.dramBaseAddr();
+    this.memBytes = memMiB * 1024 * 1024;
+  }
+  /** SBI HSM (M5c.2): this hart's status (0=STARTED, 1=STOPPED, 2=START_PENDING) + the byte
+   *  offset of its status word (for the worker's `Atomics.wait`); `wakeHart()` begins
+   *  executing at the SBI-supplied entry after the worker is notified. */
+  hartStatus(): number {
+    return this.ex.hartStatus();
+  }
+  hsmStatusOffset(): number {
+    return this.ex.hsmStatusOffset();
+  }
+  wakeHart(): void {
+    this.ex.wakeHart();
   }
   init(memMiB: number): void {
     this.ex.init(memMiB);

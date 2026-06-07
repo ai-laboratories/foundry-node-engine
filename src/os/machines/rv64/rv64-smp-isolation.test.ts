@@ -23,7 +23,7 @@ describe.skipIf(!hasWasm)("M5c.1 — two harts share memory but not registers", 
     const h0 = new WasmRv64(wasm, () => {}, undefined, undefined, 8, shared);
     h0.init(8);
     const h1 = new WasmRv64(wasm, () => {}, undefined, undefined, 8, shared);
-    h1.initHart(1);
+    h1.initHart(1, 8);
 
     expect(h0.memory).toBe(h1.memory); // the same SharedArrayBuffer
 
@@ -48,7 +48,7 @@ describe.skipIf(!hasWasm)("M5c.1 — two harts share memory but not registers", 
     const h0 = new WasmRv64(wasm, () => {}, undefined, undefined, 8, shared);
     h0.init(8);
     const h2 = new WasmRv64(wasm, () => {}, undefined, undefined, 8, shared);
-    h2.initHart(2);
+    h2.initHart(2, 8);
     h0.setReg(7, 0x1111n);
     h2.setReg(7, 0x2222n);
     expect(h0.getReg(7)).toBe(0x1111n);
