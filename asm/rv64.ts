@@ -61,6 +61,14 @@ const HSM_STARTED = 0, HSM_STOPPED = 1, HSM_START_PENDING = 2;
   atomic.store<u32>(HSM_BASE + <usize>h * HSM_STRIDE, <u32>v);
   atomic.notify(HSM_BASE + <usize>h * HSM_STRIDE, 1); // wake the parked worker (no-op if none)
 }
+// M5c.3: shared CLINT clock + IPIs. `mtime` stays a per-hart GLOBAL (touched every
+// instruction) but run() syncs it with MTIME_ADDR at each chunk boundary, so all harts
+// agree on the clock. IPIs: a shared per-hart pending word; the sender sets the target's,
+// each hart consumes ITS OWN at chunk start → a local `softSsip` (the per-instruction
+// mip.SSIP source). One-chunk latency, which the §2.3 wall-clock model tightens in M5d.
+const MTIME_ADDR: usize = 0xf8100; // shared u64 (per-chunk synced)
+const IPI_BASE: usize = 0xf8200;   // per-hart u32 pending word
+@inline function sendIpi(h: i32): void { atomic.store<u32>(IPI_BASE + <usize>h * 4, 1); atomic.notify(IPI_BASE + <usize>h * 4, 1); }
 let pc: u64 = 0;
 let nextPc: u64 = 0;
 let priv: i32 = 3;           // M=3, S=1, U=0
@@ -1247,7 +1255,10 @@ function handleSbi(): void {
   else if (eid == 0x00) sbiSetTimer(a0);
   else if (eid == 0x08) halted = true;
   else if (eid == 0x54494d45) sbiSetTimer(a0);
-  else if (eid == 0x735049) softSsip = true;
+  else if (eid == 0x735049) { // sbi_send_ipi(a0=hart_mask, a1=hart_mask_base) → set targets' SSIP
+    let mask = getX(10), base = getX(11);
+    for (let h = 0; h < 8; h++) { if ((mask & (<u64>1 << h)) != 0) { let t = <i32>base + h; if (t >= 0 && t < 8) sendIpi(t); } }
+  }
   else if (eid == 0x52464e43) { }
   else if (eid == 0x53525354) halted = true;
   else if (eid == 0x48534d) { // HSM
@@ -1293,6 +1304,8 @@ function stepOne(): void {
 
 export function run(maxInsns: u32, ticks: u64): i32 {
   if (hsmStatus(hartId) != HSM_STARTED) return 0; // STOPPED/parked hart doesn't execute (M5c.2)
+  mtime = atomic.load<u64>(MTIME_ADDR); // M5c.3: adopt the shared clock (other harts' advances)
+  if (atomic.xchg<u32>(IPI_BASE + <usize>hartId * 4, 0) != 0) softSsip = true; // consume a pending IPI
   for (let n: u32 = 0; n < maxInsns; n++) {
     mtime += ticks;
     if (timerArmed && mtime >= sbiTimecmp) softStip = true;
@@ -1302,8 +1315,9 @@ export function run(maxInsns: u32, ticks: u64): i32 {
     plicSetPending(VIRTIO_9P_IRQ, vp9IrqPending());
     if (takeInterrupt()) continue;
     stepOne();
-    if (halted) return 1;
+    if (halted) { atomic.store<u64>(MTIME_ADDR, mtime); return 1; }
   }
+  atomic.store<u64>(MTIME_ADDR, mtime); // M5c.3: publish the shared clock
   return 0;
 }
 
