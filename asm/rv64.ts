@@ -141,6 +141,12 @@ const TLB_BITS = 12; const TLB_SIZE = 1 << TLB_BITS; const TLB_MASK = TLB_SIZE -
 @inline function setTlbVal(i: i32, v: u64): void { store<u64>(tlbValBase + (<usize>i << 3), v); }
 const TLB_EMPTY: u64 = 0xffffffffffffffff;
 function flushTlb(): void { for (let i = 0; i < TLB_SIZE; i++) setTlbKey(i, TLB_EMPTY); }
+// M5d.2: flush ANOTHER hart's TLB region (for cross-hart SBI RFENCE / sfence.vma shootdown).
+// The target re-walks the page table (sees the up-to-date entries) on the resulting misses.
+function flushHartTlb(h: i32): void {
+  let base = PERHART_BASE + <usize>h * PERHART_STRIDE + 0x200; // hart h's tlbKey region
+  for (let i = 0; i < TLB_SIZE; i++) store<u64>(base + (<usize>i << 3), TLB_EMPTY);
+}
 
 @inline function effPriv(forData: bool): i32 {
   if (forData && (mstatus & MSTATUS_MPRV) != 0) return <i32>((mstatus & MSTATUS_MPP) >> 11);
@@ -872,7 +878,7 @@ function execute(insn: u32): void {
     case 0x1b: doOpImm32(insn, f3, rd, rs1); return;
     case 0x33: doOp(insn, f3, f7, rd, rs1, rs2); return;
     case 0x3b: doOp32(insn, f3, f7, rd, rs1, rs2); return;
-    case 0x0f: return;
+    case 0x0f: atomic.fence(); return; // FENCE / FENCE.I — real barrier (host store→load ordering for SMP)
     case 0x73: doSystem(insn, f3, rd, rs1); return;
     case 0x2f: doAmo(insn, f3, f7, rd, rs1, rs2); return;
     case 0x07: { let addr = getX(rs1) + iImm(insn); let dbl = f3 == 3; let v = memLoad(addr, dbl ? 8 : 4); if (trapped) return; setF(rd, dbl ? v : (0xffffffff00000000 | (v & MASK32))); markFp(); return; }
@@ -1284,7 +1290,13 @@ function handleSbi(): void {
     let mask = getX(10), base = getX(11);
     for (let h = 0; h < 8; h++) { if ((mask & (<u64>1 << h)) != 0) { let t = <i32>base + h; if (t >= 0 && t < 8) sendIpi(t); } }
   }
-  else if (eid == 0x52464e43) { }
+  else if (eid == 0x52464e43) { // RFENCE: remote_fence_i / sfence_vma[_asid] — flush targets' TLBs
+    let mask = getX(10), maskBase = getX(11);
+    for (let h = 0; h < 8; h++) {
+      let inMask = maskBase == <u64>-1 || ((maskBase <= <u64>h) && ((mask & (<u64>1 << <i32>(<u64>h - maskBase))) != 0));
+      if (inMask) flushHartTlb(h);
+    }
+  }
   else if (eid == 0x53525354) halted = true;
   else if (eid == 0x48534d) { // HSM
     if (fid == 0) { // hart_start(a0=hartid, a1=start_addr, a2=opaque)
