@@ -48,7 +48,7 @@ let mtvec: u64 = 0, mscratch: u64 = 0, mepc: u64 = 0, mcause: u64 = 0, mtval: u6
 let stvec: u64 = 0, sscratch: u64 = 0, sepc: u64 = 0, scause: u64 = 0, stval: u64 = 0, satp: u64 = 0, scounteren: u64 = 0;
 let fflags: u64 = 0, frm: u64 = 0;
 
-let reservation: u64 = 0; let reservationValid: bool = false;
+let reservation: u64 = 0, reservationVal: u64 = 0; let reservationValid: bool = false; // per-hart LR/SC
 
 // timer / soft interrupts
 let mtime: u64 = 0, sbiTimecmp: u64 = 0xffffffffffffffff;
@@ -904,25 +904,80 @@ function doOp32(insn: u32, f3: u32, f7: u32, rd: u32, rs1: u32, rs2: u32): void 
   else if (f3 == 5) { if (f7 == 0x20) setX(rd, sext(<u64>((<i64><i32>a) >> (b & 0x1f)) & MASK32, 32)); else setX(rd, sext(a >> (b & 0x1f), 32)); }
   else trap(C_ILLEGAL, insn);
 }
+// M5b: real LR/SC + AMO atomics on SHARED memory (SMP-correct). RISC-V atomics are
+// always naturally aligned + on a memory (DRAM) region; translate to the linear offset
+// (faults set `trapped`), then use WASM atomic RMW. Single-hart: identical results.
+function amoLinear(vaddr: u64, size: i32, acc: i32): usize {
+  if ((vaddr & <u64>(size - 1)) != 0) { trap(acc == ACC_W ? C_STORE_MISALIGNED : C_LOAD_MISALIGNED, vaddr); return 0; }
+  let pa = translate(vaddr, acc); if (trapped) return 0;
+  if (!inDram(pa)) { trap(acc == ACC_W ? C_STORE_ACCESS : C_LOAD_ACCESS, vaddr); return 0; }
+  return ramOff(pa);
+}
+// amomin/max have no direct WASM atomic — a cmpxchg retry loop (returns the old value).
+function amoMinMax32(off: usize, src: u32, isMax: bool, isSigned: bool): u32 {
+  while (true) {
+    let orig = atomic.load<u32>(off);
+    let keep = isSigned ? (isMax ? <i32>orig > <i32>src : <i32>orig < <i32>src) : (isMax ? orig > src : orig < src);
+    if (atomic.cmpxchg<u32>(off, orig, keep ? orig : src) == orig) return orig;
+  }
+}
+function amoMinMax64(off: usize, src: u64, isMax: bool, isSigned: bool): u64 {
+  while (true) {
+    let orig = atomic.load<u64>(off);
+    let keep = isSigned ? (isMax ? <i64>orig > <i64>src : <i64>orig < <i64>src) : (isMax ? orig > src : orig < src);
+    if (atomic.cmpxchg<u64>(off, orig, keep ? orig : src) == orig) return orig;
+  }
+}
 function doAmo(insn: u32, f3: u32, f7: u32, rd: u32, rs1: u32, rs2: u32): void {
   let funct5 = f7 >> 2; let size = f3 == 3 ? 8 : f3 == 2 ? 4 : 0;
   if (size == 0) { trap(C_ILLEGAL, insn); return; }
   let addr = getX(rs1);
-  if (funct5 == 0x02) { let v = memLoad(addr, size); if (trapped) return; reservation = addr; reservationValid = true; setX(rd, size == 4 ? sext(v, 32) : v); return; }
-  if (funct5 == 0x03) { if (reservationValid && reservation == addr) { memStore(addr, size, getX(rs2)); if (trapped) return; setX(rd, 0); } else setX(rd, 1); reservationValid = false; return; }
-  let orig = memLoad(addr, size); if (trapped) return;
-  let src = size == 4 ? (getX(rs2) & MASK32) : getX(rs2); let next: u64 = 0;
-  if (funct5 == 0x01) next = src;
-  else if (funct5 == 0x00) next = orig + src;
-  else if (funct5 == 0x04) next = orig ^ src;
-  else if (funct5 == 0x0c) next = orig & src;
-  else if (funct5 == 0x08) next = orig | src;
-  else if (funct5 == 0x10) next = (size == 4 ? (<i64><i32>orig) : <i64>orig) < (size == 4 ? (<i64><i32>src) : <i64>src) ? orig : src;
-  else if (funct5 == 0x14) next = (size == 4 ? (<i64><i32>orig) : <i64>orig) > (size == 4 ? (<i64><i32>src) : <i64>src) ? orig : src;
-  else if (funct5 == 0x18) next = orig < src ? orig : src;
-  else if (funct5 == 0x1c) next = orig > src ? orig : src;
-  else { trap(C_ILLEGAL, insn); return; }
-  memStore(addr, size, next); if (trapped) return;
+  if (funct5 == 0x02) { // LR — atomic load + record the reservation (addr + value)
+    let off = amoLinear(addr, size, ACC_R); if (trapped) return;
+    let v = size == 4 ? <u64>atomic.load<u32>(off) : atomic.load<u64>(off);
+    reservation = addr; reservationVal = v; reservationValid = true;
+    setX(rd, size == 4 ? sext(v, 32) : v); return;
+  }
+  if (funct5 == 0x03) { // SC — succeeds iff the reserved word is unchanged (cmpxchg)
+    let ok = false;
+    if (reservationValid && reservation == addr) {
+      let off = amoLinear(addr, size, ACC_W); if (trapped) return;
+      let nv = getX(rs2);
+      if (size == 4) { let exp = <u32>reservationVal; ok = atomic.cmpxchg<u32>(off, exp, <u32>nv) == exp; }
+      else { let exp = reservationVal; ok = atomic.cmpxchg<u64>(off, exp, nv) == exp; }
+    }
+    setX(rd, ok ? 0 : 1); reservationValid = false; return;
+  }
+  // AMO* — atomic read-modify-write; returns the original value.
+  let off = amoLinear(addr, size, ACC_W); if (trapped) return;
+  let src = size == 4 ? (getX(rs2) & MASK32) : getX(rs2); let orig: u64 = 0;
+  if (size == 4) {
+    let s = <u32>src, o: u32 = 0;
+    if (funct5 == 0x01) o = atomic.xchg<u32>(off, s);
+    else if (funct5 == 0x00) o = atomic.add<u32>(off, s);
+    else if (funct5 == 0x04) o = atomic.xor<u32>(off, s);
+    else if (funct5 == 0x0c) o = atomic.and<u32>(off, s);
+    else if (funct5 == 0x08) o = atomic.or<u32>(off, s);
+    else if (funct5 == 0x10) o = amoMinMax32(off, s, false, true);  // amomin
+    else if (funct5 == 0x14) o = amoMinMax32(off, s, true, true);   // amomax
+    else if (funct5 == 0x18) o = amoMinMax32(off, s, false, false); // amominu
+    else if (funct5 == 0x1c) o = amoMinMax32(off, s, true, false);  // amomaxu
+    else { trap(C_ILLEGAL, insn); return; }
+    orig = <u64>o;
+  } else {
+    let s = src, o: u64 = 0;
+    if (funct5 == 0x01) o = atomic.xchg<u64>(off, s);
+    else if (funct5 == 0x00) o = atomic.add<u64>(off, s);
+    else if (funct5 == 0x04) o = atomic.xor<u64>(off, s);
+    else if (funct5 == 0x0c) o = atomic.and<u64>(off, s);
+    else if (funct5 == 0x08) o = atomic.or<u64>(off, s);
+    else if (funct5 == 0x10) o = amoMinMax64(off, s, false, true);
+    else if (funct5 == 0x14) o = amoMinMax64(off, s, true, true);
+    else if (funct5 == 0x18) o = amoMinMax64(off, s, false, false);
+    else if (funct5 == 0x1c) o = amoMinMax64(off, s, true, false);
+    else { trap(C_ILLEGAL, insn); return; }
+    orig = o;
+  }
   setX(rd, size == 4 ? sext(orig, 32) : orig);
 }
 
@@ -1254,7 +1309,7 @@ export function saveState(): i32 {
   wv(pc); wv(<u64>priv); wv(instretLo);
   wv(mstatus); wv(medeleg); wv(mideleg); wv(mie); wv(mtvec); wv(mscratch); wv(mepc); wv(mcause); wv(mtval); wv(mcounteren);
   wv(stvec); wv(sscratch); wv(sepc); wv(scause); wv(stval); wv(satp); wv(scounteren);
-  wv(fflags); wv(frm); wv(reservation); wv(reservationValid ? 1 : 0);
+  wv(fflags); wv(frm); wv(reservation); wv(reservationVal); wv(reservationValid ? 1 : 0);
   wv(timerArmed ? 1 : 0); wv(softStip ? 1 : 0); wv(softSsip ? 1 : 0); wv(halted ? 1 : 0); wv(<u64>haltCode);
   wv(mtime); wv(sbiTimecmp);
   wv(<u64>D.uIer); wv(<u64>D.uLcr); wv(<u64>D.uMcr); wv(<u64>D.uScr); wv(<u64>D.uDll); wv(<u64>D.uDlm); wv(D.uThrInt != 0 ? 1 : 0);
@@ -1282,7 +1337,7 @@ export function loadState(): void {
   pc = rv(); priv = <i32>rv(); instretLo = rv();
   mstatus = rv(); medeleg = rv(); mideleg = rv(); mie = rv(); mtvec = rv(); mscratch = rv(); mepc = rv(); mcause = rv(); mtval = rv(); mcounteren = rv();
   stvec = rv(); sscratch = rv(); sepc = rv(); scause = rv(); stval = rv(); satp = rv(); scounteren = rv();
-  fflags = rv(); frm = rv(); reservation = rv(); reservationValid = rv() != 0;
+  fflags = rv(); frm = rv(); reservation = rv(); reservationVal = rv(); reservationValid = rv() != 0;
   timerArmed = rv() != 0; softStip = rv() != 0; softSsip = rv() != 0; halted = rv() != 0; haltCode = <i32>rv();
   mtime = rv(); sbiTimecmp = rv();
   D.uIer = <i32>rv(); D.uLcr = <i32>rv(); D.uMcr = <i32>rv(); D.uScr = <i32>rv(); D.uDll = <i32>rv(); D.uDlm = <i32>rv(); D.uThrInt = rv() != 0 ? 1 : 0;
