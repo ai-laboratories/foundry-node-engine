@@ -69,6 +69,19 @@ const HSM_STARTED = 0, HSM_STOPPED = 1, HSM_START_PENDING = 2;
 const MTIME_ADDR: usize = 0xf8100; // shared u64 (per-chunk synced)
 const IPI_BASE: usize = 0xf8200;   // per-hart u32 pending word
 @inline function sendIpi(h: i32): void { atomic.store<u32>(IPI_BASE + <usize>h * 4, 1); atomic.notify(IPI_BASE + <usize>h * 4, 1); }
+// M5d: a coarse spinlock serialising ALL device (MMIO) access across harts. DRAM stays
+// lock-free (the guest synchronises it with the A-extension atomics); only the shared device
+// control block needs mutual exclusion. Critical sections are brief, so a plain spin is fine.
+const MMIO_LOCK: usize = 0xf8300;
+@inline function mmioLock(): void { while (atomic.cmpxchg<u32>(MMIO_LOCK, 0, 1) != 0) {} }
+@inline function mmioUnlock(): void { atomic.store<u32>(MMIO_LOCK, 0); }
+// M5d: publish the shared clock as an atomic MAX so it stays MONOTONIC under true
+// parallelism — a hart that loaded a stale `mtime` must not drag the shared value backwards
+// (which would break guest timer deadlines). Single-hart: identical to a plain store.
+function mtimePublish(v: u64): void {
+  let cur = atomic.load<u64>(MTIME_ADDR);
+  while (v > cur) { let old = atomic.cmpxchg<u64>(MTIME_ADDR, cur, v); if (old == cur) break; cur = old; }
+}
 let pc: u64 = 0;
 let nextPc: u64 = 0;
 let priv: i32 = 3;           // M=3, S=1, U=0
@@ -290,28 +303,37 @@ function busLoad(pa: u64, size: i32, accFault: i32): u64 {
     if (ramOff(pa) + size > RAM_BASE + RAM_BYTES) { trap(accFault, pa); return 0; }
     return ramLoad(pa, size);
   }
-  if (pa >= UART_BASE && pa < UART_END) return uartRead(pa - UART_BASE);
-  if (pa >= PLIC_BASE && pa < PLIC_END) return plicRead(pa - PLIC_BASE);
-  if (pa >= CLINT_BASE && pa < CLINT_END) return clintRead(pa - CLINT_BASE, size);
-  if (pa >= TEST_BASE && pa < TEST_END) return 0;
-  if (pa >= VIRTIO_BASE && pa < VIRTIO_END) return vnRead(pa - VIRTIO_BASE, size);
-  if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) return vbRead(pa - VIRTIO2_BASE, size);
-  if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) return vp9Read(pa - VIRTIO3_BASE, size);
-  trap(accFault, pa); return 0;
+  mmioLock(); // M5d: serialise device access across harts
+  let r: u64 = 0; let ok = true;
+  if (pa >= UART_BASE && pa < UART_END) r = uartRead(pa - UART_BASE);
+  else if (pa >= PLIC_BASE && pa < PLIC_END) r = plicRead(pa - PLIC_BASE);
+  else if (pa >= CLINT_BASE && pa < CLINT_END) r = clintRead(pa - CLINT_BASE, size);
+  else if (pa >= TEST_BASE && pa < TEST_END) r = 0;
+  else if (pa >= VIRTIO_BASE && pa < VIRTIO_END) r = vnRead(pa - VIRTIO_BASE, size);
+  else if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) r = vbRead(pa - VIRTIO2_BASE, size);
+  else if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) r = vp9Read(pa - VIRTIO3_BASE, size);
+  else ok = false;
+  mmioUnlock();
+  if (!ok) { trap(accFault, pa); return 0; }
+  return r;
 }
 function busStore(pa: u64, size: i32, v: u64): void {
   if (inDram(pa)) {
     if (ramOff(pa) + size > RAM_BASE + RAM_BYTES) { trap(C_STORE_ACCESS, pa); return; }
     ramStore(pa, size, v); return;
   }
-  if (pa >= UART_BASE && pa < UART_END) { uartWrite(pa - UART_BASE, v); return; }
-  if (pa >= PLIC_BASE && pa < PLIC_END) { plicWrite(pa - PLIC_BASE, v); return; }
-  if (pa >= CLINT_BASE && pa < CLINT_END) { clintWrite(pa - CLINT_BASE, size, v); return; }
-  if (pa >= TEST_BASE && pa < TEST_END) { testWrite(v); return; }
-  if (pa >= VIRTIO_BASE && pa < VIRTIO_END) { vnWrite(pa - VIRTIO_BASE, v); return; }
-  if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) { vbWrite(pa - VIRTIO2_BASE, v); return; }
-  if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) { vp9Write(pa - VIRTIO3_BASE, v); return; }
-  trap(C_STORE_ACCESS, pa);
+  mmioLock(); // M5d: serialise device access across harts
+  let ok = true;
+  if (pa >= UART_BASE && pa < UART_END) uartWrite(pa - UART_BASE, v);
+  else if (pa >= PLIC_BASE && pa < PLIC_END) plicWrite(pa - PLIC_BASE, v);
+  else if (pa >= CLINT_BASE && pa < CLINT_END) clintWrite(pa - CLINT_BASE, size, v);
+  else if (pa >= TEST_BASE && pa < TEST_END) testWrite(v);
+  else if (pa >= VIRTIO_BASE && pa < VIRTIO_END) vnWrite(pa - VIRTIO_BASE, v);
+  else if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) vbWrite(pa - VIRTIO2_BASE, v);
+  else if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) vp9Write(pa - VIRTIO3_BASE, v);
+  else ok = false;
+  mmioUnlock();
+  if (!ok) trap(C_STORE_ACCESS, pa);
 }
 
 // page-aware translated memory access
@@ -1309,18 +1331,21 @@ export function run(maxInsns: u32, ticks: u64): i32 {
   if (hsmStatus(hartId) != HSM_STARTED) return 0; // STOPPED/parked hart doesn't execute (M5c.2)
   mtime = atomic.load<u64>(MTIME_ADDR); // M5c.3: adopt the shared clock (other harts' advances)
   if (atomic.xchg<u32>(IPI_BASE + <usize>hartId * 4, 0) != 0) softSsip = true; // consume a pending IPI
-  for (let n: u32 = 0; n < maxInsns; n++) {
+  let owner = hartId == 0; // M5d: device-IRQ sampling is owned by hart 0 (devices route to its
+  for (let n: u32 = 0; n < maxInsns; n++) { // PLIC context); avoids a per-instruction RMW race on the pending bitmap
     mtime += ticks;
     if (timerArmed && mtime >= sbiTimecmp) softStip = true;
-    plicSetPending(10, uartIrq());
-    plicSetPending(VIRTIO_NET_IRQ, vnIrqPending());
-    plicSetPending(VIRTIO_BLK_IRQ, vbIrqPending());
-    plicSetPending(VIRTIO_9P_IRQ, vp9IrqPending());
+    if (owner) {
+      plicSetPending(10, uartIrq());
+      plicSetPending(VIRTIO_NET_IRQ, vnIrqPending());
+      plicSetPending(VIRTIO_BLK_IRQ, vbIrqPending());
+      plicSetPending(VIRTIO_9P_IRQ, vp9IrqPending());
+    }
     if (takeInterrupt()) continue;
     stepOne();
-    if (halted) { atomic.store<u64>(MTIME_ADDR, mtime); return 1; }
+    if (halted) { mtimePublish(mtime); return 1; }
   }
-  atomic.store<u64>(MTIME_ADDR, mtime); // M5c.3: publish the shared clock
+  mtimePublish(mtime); // M5c.3/d: publish the shared clock (monotonic)
   return 0;
 }
 
