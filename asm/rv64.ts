@@ -82,6 +82,10 @@ function mtimePublish(v: u64): void {
   let cur = atomic.load<u64>(MTIME_ADDR);
   while (v > cur) { let old = atomic.cmpxchg<u64>(MTIME_ADDR, cur, v); if (old == cur) break; cur = old; }
 }
+// M5d: the COHERENT clock all harts must agree on (rdtime / CLINT mtime). Publishes this
+// hart's local mtime then returns the shared MAX — so CPUs never see a clock that differs
+// or goes backwards across harts (Linux sched_clock/timekeeping require one global clock).
+@inline function mtimeNow(): u64 { mtimePublish(mtime); return atomic.load<u64>(MTIME_ADDR); }
 let pc: u64 = 0;
 let nextPc: u64 = 0;
 let priv: i32 = 3;           // M=3, S=1, U=0
@@ -100,6 +104,11 @@ let mtime: u64 = 0, sbiTimecmp: u64 = 0xffffffffffffffff;
 let timerArmed: bool = false, softStip: bool = false, softSsip: bool = false;
 
 let halted: bool = false; let haltCode: i32 = 0;
+let wfiIdle: bool = false; // M5d: WFI executed → run() yields (code 2) so the worker can park instead of spinning
+// M5d: SMP costs (atomic coherent clock, MMIO lock, real FENCE) only matter once a 2nd hart
+// runs. Until then (single-hart, and every VM before SMP bring-up) skip them — byte-identical
+// + as fast as before. Set true when a hart is started (hart_start / wakeHart).
+let smpActive: bool = false;
 
 // trap signalling (exception-free)
 let trapped: bool = false; let trapCause: i32 = 0; let trapTval: u64 = 0;
@@ -309,7 +318,7 @@ function busLoad(pa: u64, size: i32, accFault: i32): u64 {
     if (ramOff(pa) + size > RAM_BASE + RAM_BYTES) { trap(accFault, pa); return 0; }
     return ramLoad(pa, size);
   }
-  mmioLock(); // M5d: serialise device access across harts
+  if (smpActive) mmioLock(); // M5d: serialise device access across harts (only when ≥2 run)
   let r: u64 = 0; let ok = true;
   if (pa >= UART_BASE && pa < UART_END) r = uartRead(pa - UART_BASE);
   else if (pa >= PLIC_BASE && pa < PLIC_END) r = plicRead(pa - PLIC_BASE);
@@ -319,7 +328,7 @@ function busLoad(pa: u64, size: i32, accFault: i32): u64 {
   else if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) r = vbRead(pa - VIRTIO2_BASE, size);
   else if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) r = vp9Read(pa - VIRTIO3_BASE, size);
   else ok = false;
-  mmioUnlock();
+  if (smpActive) mmioUnlock();
   if (!ok) { trap(accFault, pa); return 0; }
   return r;
 }
@@ -328,7 +337,7 @@ function busStore(pa: u64, size: i32, v: u64): void {
     if (ramOff(pa) + size > RAM_BASE + RAM_BYTES) { trap(C_STORE_ACCESS, pa); return; }
     ramStore(pa, size, v); return;
   }
-  mmioLock(); // M5d: serialise device access across harts
+  if (smpActive) mmioLock(); // M5d: serialise device access across harts (only when ≥2 run)
   let ok = true;
   if (pa >= UART_BASE && pa < UART_END) uartWrite(pa - UART_BASE, v);
   else if (pa >= PLIC_BASE && pa < PLIC_END) plicWrite(pa - PLIC_BASE, v);
@@ -338,7 +347,7 @@ function busStore(pa: u64, size: i32, v: u64): void {
   else if (pa >= VIRTIO2_BASE && pa < VIRTIO2_END) vbWrite(pa - VIRTIO2_BASE, v);
   else if (pa >= VIRTIO3_BASE && pa < VIRTIO3_END) vp9Write(pa - VIRTIO3_BASE, v);
   else ok = false;
-  mmioUnlock();
+  if (smpActive) mmioUnlock();
   if (!ok) trap(C_STORE_ACCESS, pa);
 }
 
@@ -440,8 +449,8 @@ function plicWrite(off: u64, val: u64): void {
 
 // CLINT (minimal — kernel uses SBI; provide mtime for any direct read)
 function clintRead(off: u64, size: i32): u64 {
-  if (off == 0xbff8) return mtime;
-  if (off == 0xbffc) return mtime >> 32;
+  if (off == 0xbff8) return smpActive ? mtimeNow() : mtime;
+  if (off == 0xbffc) return (smpActive ? mtimeNow() : mtime) >> 32;
   return 0;
 }
 function clintWrite(off: u64, size: i32, v: u64): void { /* mtimecmp via SBI; ignore */ }
@@ -878,7 +887,7 @@ function execute(insn: u32): void {
     case 0x1b: doOpImm32(insn, f3, rd, rs1); return;
     case 0x33: doOp(insn, f3, f7, rd, rs1, rs2); return;
     case 0x3b: doOp32(insn, f3, f7, rd, rs1, rs2); return;
-    case 0x0f: atomic.fence(); return; // FENCE / FENCE.I — real barrier (host store→load ordering for SMP)
+    case 0x0f: if (smpActive) atomic.fence(); return; // FENCE — real barrier only when ≥2 harts (else a nop, as before)
     case 0x73: doSystem(insn, f3, rd, rs1); return;
     case 0x2f: doAmo(insn, f3, f7, rd, rs1, rs2); return;
     case 0x07: { let addr = getX(rs1) + iImm(insn); let dbl = f3 == 3; let v = memLoad(addr, dbl ? 8 : 4); if (trapped) return; setF(rd, dbl ? v : (0xffffffff00000000 | (v & MASK32))); markFp(); return; }
@@ -1162,7 +1171,7 @@ function csrRead(addr: u32): u64 {
     case 0x306: return mcounteren;
     case 0xf14: case 0xf11: case 0xf12: case 0xf13: return 0;
     case 0xc00: case 0xc02: return instretLo;
-    case 0xc01: return mtime;
+    case 0xc01: return smpActive ? mtimeNow() : mtime; // rdtime — coherent shared clock only when ≥2 harts
     case 0x001: return fflags;
     case 0x002: return frm;
     case 0x003: return (frm << 5) | (fflags & 0x1f);
@@ -1207,7 +1216,7 @@ function doSystem(insn: u32, f3: u32, rd: u32, rs1: u32): void {
     if (imm == 0x001) { trap(C_BREAK, 0); return; }
     if (imm == 0x102) { sret(); return; }
     if (imm == 0x302) { mret(); return; }
-    if (imm == 0x105) return; // WFI
+    if (imm == 0x105) return; // WFI (nop) — park disabled per request; harts spin while idle
     if (((insn >> 25) & 0x7f) == 0x09) { flushTlb(); return; } // SFENCE.VMA
     trap(C_ILLEGAL, insn); return;
   }
@@ -1305,6 +1314,7 @@ function handleSbi(): void {
         let base = HSM_BASE + <usize>tgt * HSM_STRIDE;
         store<u64>(base + 8, getX(11)); store<u64>(base + 16, getX(12));
         hsmSetStatus(tgt, HSM_START_PENDING); // notifies the parked hart
+        smpActive = true; // a 2nd hart is coming up → enable the SMP coherence costs
       } else err = <u64>-6; // SBI_ERR_ALREADY_AVAILABLE
     } else if (fid == 1) { hsmSetStatus(hartId, HSM_STOPPED); } // hart_stop(self) → run() will yield
     else if (fid == 2) { val = (a0 >= 0 && a0 < 8) ? <u64>hsmStatus(<i32>a0) : <u64>-3; } // hart_get_status
@@ -1356,6 +1366,7 @@ export function run(maxInsns: u32, ticks: u64): i32 {
     if (takeInterrupt()) continue;
     stepOne();
     if (halted) { mtimePublish(mtime); return 1; }
+    if (wfiIdle) { wfiIdle = false; mtimePublish(mtime); return 2; } // idle → let the worker park (wake on IPI/timer)
   }
   mtimePublish(mtime); // M5c.3/d: publish the shared clock (monotonic)
   return 0;
@@ -1393,6 +1404,7 @@ export function wakeHart(): void {
   setX(11, load<u64>(base + 16)); // a1 = opaque
   medeleg = 0xb1ff; mideleg = 0x222; // SBI gives each hart S-mode trap delegation (cf. setupBoot)
   priv = 1;                  // S-mode
+  smpActive = true;          // this secondary hart runs in parallel → SMP coherence on
   hsmSetStatus(hartId, HSM_STARTED);
 }
 export function hartStatus(): i32 { return hsmStatus(hartId); }

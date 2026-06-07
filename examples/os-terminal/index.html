@@ -40,9 +40,9 @@
           "rebooting; <b>Download</b>/<b>Upload</b> move that snapshot as a file; <b>Reset</b> wipes it.",
         tags: ["Linux", "RISC-V", "WASM", "networking", "snapshot", "resume"],
         layout: "custom",
+        vmConfig: true, // vCPU (1–4) + RAM (256 MiB–4 GiB) dropdowns next to ▶ Run
       });
 
-      const MEM_MIB = 256;       // guest RAM (up to 2048 is supported; bigger ⇒ bigger snapshots)
       const SNAP_KEY = "os-terminal-vm";
 
       // ── a tiny IndexedDB store for one VM snapshot ({ cpu, ram }) ──────────
@@ -68,10 +68,13 @@
 
       ui.onRun(async () => {
         const C = { dim: "\x1b[90m", teal: "\x1b[36m", grn: "\x1b[32m", red: "\x1b[31m", yel: "\x1b[33m", bold: "\x1b[1m", rst: "\x1b[0m" };
+        // vCPU + RAM are set via the dropdowns (no hidden default) and passed to the API.
+        const MEM_MIB = ui.vmConfig.memMiB();
+        const VCPUS = ui.vmConfig.vcpus();
         const panel = ui.contentEl;
         const head = document.createElement("div");
         head.className = "ff-panel-head";
-        head.innerHTML = `<span class="lbl">linux console (ttyS0)</span><span style="font-size:10.5px;color:var(--teal);">riscv64 · WASM · ${MEM_MIB} MiB</span>`;
+        head.innerHTML = `<span class="lbl">linux console (ttyS0)</span><span style="font-size:10.5px;color:var(--teal);">riscv64 · WASM · ${VCPUS} vCPU · ${MEM_MIB} MiB</span>`;
         panel.appendChild(head);
 
         // ── the VM snapshot controls — placed on the SAME ROW as ▶ Run ────────
@@ -115,11 +118,12 @@
         }
 
         // ── fetch assets (the committed WASM core + a stock kernel Image + initramfs) ──
-        const fetchBytes = async (u) => { const r = await fetch(u, { cache: "force-cache" }); if (!r.ok) throw Object.assign(new Error(`${u} → ${r.status}`), { status: r.status }); return new Uint8Array(await r.arrayBuffer()); };
+        const fetchBytes = async (u, cache = "force-cache") => { const r = await fetch(u, { cache }); if (!r.ok) throw Object.assign(new Error(`${u} → ${r.status}`), { status: r.status }); return new Uint8Array(await r.arrayBuffer()); };
         ui.setStatus("fetching kernel + rootfs…");
         let coreWasm, kernelImage, initramfs, osWorkerSrc;
         try {
-          [coreWasm, osWorkerSrc] = await Promise.all([fetchBytes("./rv64-core.wasm"), fetch("/dist/os-worker.js").then((r) => r.text())]);
+          // the wasm core + os-worker change with builds → "reload" (no stale cache); kernel/rootfs are static → force-cache
+          [coreWasm, osWorkerSrc] = await Promise.all([fetchBytes("./rv64-core.wasm", "reload"), fetch("/dist/os-worker.js", { cache: "reload" }).then((r) => r.text())]);
           [kernelImage, initramfs] = await Promise.all([fetchBytes("./Image"), fetchBytes("./initramfs.cpio")]);
         } catch (e) {
           term.writeln(C.red + C.bold + "Missing boot image." + C.rst + " " + C.dim + (e.message || e) + C.rst);
@@ -135,9 +139,9 @@
         term.writeln(C.teal + C.bold + "FoundryOS" + C.rst + C.dim + (saved ? " · resuming your saved VM…" : " · booting stock riscv64 Linux…") + C.rst);
 
         const os = await FoundryOsEngine.boot({
-          backend: "rv64-wasm", memMiB: MEM_MIB, coreWasm, kernelImage, initramfs,
+          backend: "rv64-wasm", memMiB: MEM_MIB, vcpus: VCPUS, coreWasm, kernelImage, initramfs,
           net: true, netProxy: "/__net__?url=",
-          bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
+          bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog retain_initrd",
           osWorkerFactory: () => createInlineWorker(osWorkerSrc),
         });
         ui.onStop(() => { clearInterval(autosave); bar.remove(); try { os.kill(); } catch (e) {} });

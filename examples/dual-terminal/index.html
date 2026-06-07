@@ -34,6 +34,7 @@
           "terminal to it; press <code>Ctrl-]</code> to detach back to Node. The two engines run in separate workers.",
         tags: ["dual model", "Node", "Linux", "RISC-V", "one terminal"],
         layout: "custom",
+        vmConfig: true, // vCPU + RAM dropdowns for the Linux VM
       });
 
       ui.onRun(async () => {
@@ -66,8 +67,8 @@
 
         ui.setStatus("booting the Node runtime…");
         const [engineWorkerSrc, osWorkerSrc] = await Promise.all([
-          fetch("/dist/engine-worker.js").then((r) => r.text()),
-          fetch("/dist/os-worker.js").then((r) => r.text()),
+          fetch("/dist/engine-worker.js", { cache: "reload" }).then((r) => r.text()),
+          fetch("/dist/os-worker.js", { cache: "reload" }).then((r) => r.text()),
         ]);
 
         // 1) the FoundryNodeEngine shell (active by default)
@@ -91,9 +92,9 @@
         const loadOsAssets = async () => {
           if (osAssets) return osAssets;
           term.writeln(C.dim + "[fetching the Linux kernel + rootfs…]" + C.rst);
-          const fetchBytes = async (u) => new Uint8Array(await (await fetch(u, { cache: "force-cache" })).arrayBuffer());
+          const fetchBytes = async (u, cache = "force-cache") => new Uint8Array(await (await fetch(u, { cache })).arrayBuffer());
           osAssets = {
-            coreWasm: await fetchBytes("../os-terminal/rv64-core.wasm"),
+            coreWasm: await fetchBytes("../os-terminal/rv64-core.wasm", "reload"),
             kernelImage: await fetchBytes("../os-terminal/Image"),
             initramfs: await fetchBytes("../os-terminal/initramfs.cpio"),
           };
@@ -102,9 +103,9 @@
         registerOsCommand(dual, session, async () => {
           const a = await loadOsAssets();
           return FoundryOsEngine.boot({
-            backend: "rv64-wasm", memMiB: 256, ...a,
+            backend: "rv64-wasm", memMiB: ui.vmConfig.memMiB(), vcpus: ui.vmConfig.vcpus(), ...a,
             net: true, netProxy: "/__net__?url=",
-            bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
+            bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog retain_initrd",
             osWorkerFactory: () => createInlineWorker(osWorkerSrc),
           });
         });

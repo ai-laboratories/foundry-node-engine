@@ -433,6 +433,8 @@ export function createWasmMachine(host: MachineHost, config: MachineConfig): Mac
             conBuf.push(b); // flushed per run-chunk in loop()
           },
           onNetTx,
+          vcpus: config.vcpus, // SMP: DTB declares N cpus (secondaries run in their own workers)
+          sharedMemory: config.sharedMemory, // SMP: all harts of this VM share this memory
         });
       } catch (e) {
         host.fault("core-panic", String((e as Error)?.stack ?? e));

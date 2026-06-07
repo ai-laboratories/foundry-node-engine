@@ -98,6 +98,12 @@ export interface MachineConfig {
   diskSectors?: number;
   /** virtio-9p host share: files seeded into an in-guest MemoryVolume (mount tag "fnevol"). */
   shareFiles?: Record<string, string>;
+  /** SMP (M5c): number of harts/CPUs. Default 1. With ≥2, the DTB declares N cpus and the
+   *  host spawns one worker per hart over a shared memory (the kernel brings the secondaries
+   *  up via SBI HSM; each parks on `Atomics.wait` until started). */
+  vcpus?: number;
+  /** SMP: the shared `WebAssembly.Memory` all harts of this VM run over (set by the host). */
+  sharedMemory?: WebAssembly.Memory;
 }
 
 /** A backend instance, living in the worker. `boot()` runs the init sequence and
@@ -137,7 +143,8 @@ export interface OsWorkerInit {
 
 /** main → worker. */
 export type OsMainToWorker =
-  | { type: "start"; config: MachineConfig }
+  | { type: "start"; config: MachineConfig; sharedMemory?: WebAssembly.Memory } // boot hart 0 (SMP: over a shared memory)
+  | { type: "start-secondary"; config: MachineConfig; sharedMemory: WebAssembly.Memory; hartId: number } // SMP secondary hart
   | { type: "stdin"; data: Uint8Array }
   | { type: "snapshot-request"; id: number } // capture a VM snapshot
   | { type: "restore"; id: number; snapshot: VmSnapshot } // restore one
@@ -207,6 +214,9 @@ export interface OsBootOptions {
   mounts?: OsMountSpec[];
   /** Guest RAM in MiB (default 256). */
   memMiB?: number;
+  /** SMP: number of vCPUs/harts (default 1). ≥2 boots the guest as an N-CPU SMP machine,
+   *  one Web Worker per hart over a shared memory (true parallelism). */
+  vcpus?: number;
   /** Kernel command line. */
   cmdline?: string;
   /** IndexedDB overlay namespace; omit for an ephemeral disk. */

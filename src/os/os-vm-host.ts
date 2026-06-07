@@ -23,8 +23,20 @@ import { startBlockServer, type BlockBackend } from "./block-channel";
 import { ConsoleSink } from "./console-bridge";
 import type { MachineConfig, OsFault, OsWorkerToMain, TerminalLike, VmSnapshot } from "./os-engine";
 
+// SMP: one shared WebAssembly.Memory per VM, sized to the control region + `memMiB` of guest
+// RAM (matching wasm-cpu's pagesForMem). All harts of the VM run over it. Needs cross-origin
+// isolation (COOP/COEP) — already required by FNE's SAB block-channel.
+const WASM_PAGE = 65536;
+const RAM_BASE_BYTES = 0x100000;
+function makeSharedMemory(memMiB: number): WebAssembly.Memory {
+  const pages = Math.ceil((RAM_BASE_BYTES + memMiB * 1024 * 1024) / WASM_PAGE);
+  return new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+}
+
 export class OsVmHost {
   private worker: InlineWorkerHandle | null = null;
+  private secondaries: InlineWorkerHandle[] = []; // SMP: one worker per secondary hart
+  private sharedMemory: WebAssembly.Memory | null = null;
   private stopServer: (() => void) | null = null;
   private started = false;
   private _exitCode: number | null = null;
@@ -57,6 +69,9 @@ export class OsVmHost {
     const channel = createSyncChannel();
     this.stopServer = startBlockServer(this.backend, channel);
 
+    // SMP: allocate the VM's shared memory up front so every hart's worker runs over it.
+    if ((this.config.vcpus ?? 1) >= 2) this.sharedMemory = makeSharedMemory(this.config.memMiB);
+
     const worker = this.factory();
     this.worker = worker;
     worker.onMessage((raw) => this.onMessage(raw as OsWorkerToMain));
@@ -71,7 +86,8 @@ export class OsVmHost {
   private onMessage(m: OsWorkerToMain): void {
     switch (m.type) {
       case "worker-ready":
-        this.worker?.postMessage({ type: "start", config: this.config });
+        this.worker?.postMessage({ type: "start", config: this.config, sharedMemory: this.sharedMemory ?? undefined });
+        if (this.sharedMemory) this.spawnSecondaries();
         return;
       case "console":
         this.sink.push(m.data);
@@ -176,6 +192,19 @@ export class OsVmHost {
 
   // --- teardown ----------------------------------------------------------
 
+  /** SMP: spawn one worker per secondary hart (1..vcpus-1) over the VM's shared memory. Each
+   *  parks until the kernel HSM-starts it; their console/faults route through the same sink. */
+  private spawnSecondaries(): void {
+    const vcpus = this.config.vcpus ?? 1;
+    for (let h = 1; h < vcpus; h++) {
+      const sw = this.factory();
+      sw.onMessage((raw) => this.onMessage(raw as OsWorkerToMain));
+      sw.onError((err) => this.emitFault({ kind: "core-panic", detail: `secondary hart ${h}: ${String(err.stack ?? err.message)}` }));
+      sw.postMessage({ type: "start-secondary", config: this.config, sharedMemory: this.sharedMemory!, hartId: h });
+      this.secondaries.push(sw);
+    }
+  }
+
   /** Terminate the worker + stop the block server. Safe to call repeatedly. */
   kill(): void {
     this.finish(this._exitCode ?? 137); // 128 + SIGKILL, like a real killed process
@@ -188,6 +217,8 @@ export class OsVmHost {
     this.stopServer = null;
     void this.worker?.terminate();
     this.worker = null;
+    for (const sw of this.secondaries) void sw.terminate(); // SMP: stop the secondary harts
+    this.secondaries = [];
     const cbs = [...this.exitCbs];
     this.exitCbs.clear();
     for (const cb of cbs) cb(code);

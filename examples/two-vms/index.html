@@ -42,6 +42,7 @@
           "live log (DHCP / ARP / L2 forwarding / DNS / NAT). Each VM is its own worker = its own CPU core.",
         tags: ["multi-VM", "virtual router", "start/stop", "2 cores"],
         layout: "custom",
+        vmConfig: true, // vCPU + RAM dropdowns; set them before starting each VM (per-VM config)
       });
 
       // This example has NO main Run/Stop button — every node (router + 2 VMs) has its
@@ -113,8 +114,9 @@
           p.term.clear();
           p.term.writeln(C.teal + `booting VM ${n}…` + C.rst);
           p.os = await FoundryOsEngine.boot({
-            backend: "rv64-wasm", memMiB: 256, coreWasm, kernelImage, initramfs, net: "external",
-            bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
+            backend: "rv64-wasm", memMiB: ui.vmConfig.memMiB(), vcpus: ui.vmConfig.vcpus(),
+            coreWasm, kernelImage, initramfs, net: "external",
+            bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog retain_initrd",
             osWorkerFactory: () => createInlineWorker(osWorkerSrc),
           });
           p.unTerm = p.os.bindTerminal(p.term);
@@ -141,9 +143,9 @@
 
         // ── fetch the kernel assets in the background, then enable Start ──────
         ui.setStatus("loading kernel…");
-        const fetchBytes = async (u) => { const r = await fetch(u, { cache: "force-cache" }); if (!r.ok) throw Object.assign(new Error(`${u} → ${r.status}`), { status: r.status }); return new Uint8Array(await r.arrayBuffer()); };
+        const fetchBytes = async (u, cache = "force-cache") => { const r = await fetch(u, { cache }); if (!r.ok) throw Object.assign(new Error(`${u} → ${r.status}`), { status: r.status }); return new Uint8Array(await r.arrayBuffer()); };
         try {
-          [coreWasm, osWorkerSrc] = await Promise.all([fetchBytes("../os-terminal/rv64-core.wasm"), fetch("/dist/os-worker.js").then((r) => r.text())]);
+          [coreWasm, osWorkerSrc] = await Promise.all([fetchBytes("../os-terminal/rv64-core.wasm", "reload"), fetch("/dist/os-worker.js", { cache: "reload" }).then((r) => r.text())]);
           [kernelImage, initramfs] = await Promise.all([fetchBytes("../os-terminal/Image"), fetchBytes("../os-terminal/initramfs.cpio")]);
         } catch (e) {
           [vm1, routerPane, vm2].forEach((p) => p.term.writeln(C.red + "missing kernel image — see os-terminal/README" + C.rst));

@@ -142,6 +142,34 @@ export function mountShell(opts = {}) {
   // it works for every example with no per-example wiring.
   const timer = el("span", "ff-timer");
   controls.appendChild(timer);
+
+  // ── optional vCPU + RAM selectors (OS-engine examples) ───────────────────────
+  // `mountShell({ vmConfig: true })` adds two dropdowns next to ▶ Run. There is NO
+  // hidden default: the example reads `ui.vmConfig.vcpus()` / `.memMiB()` and passes
+  // them explicitly to `FoundryOsEngine.boot(...)`. Disabled while a VM is running
+  // (vCPU/RAM are fixed at boot). Defaults to the first option (1 vCPU · 256 MiB).
+  let vmConfig = null;
+  if (opts.vmConfig) {
+    const cpuOpts = (opts.vmConfig && opts.vmConfig.cpu) || [1, 2, 3, 4];
+    const ramOpts = (opts.vmConfig && opts.vmConfig.ram) || [256, 512, 1024, 2048, 4096];
+    const selCss =
+      "background:#0a0f1a;color:#e9eef7;border:1px solid rgba(94,234,212,0.25);border-radius:6px;padding:3px 7px;font-size:11.5px;font-family:inherit;cursor:pointer;";
+    const mk = (id, label, vals, fmt) => {
+      const wrap = el("label");
+      wrap.style.cssText = "display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--ink-dim,#93a0b8);margin-left:6px;";
+      wrap.innerHTML = `<span>${label}</span><select id="${id}" style="${selCss}">${vals.map((v) => `<option value="${v}">${fmt(v)}</option>`).join("")}</select>`;
+      controls.appendChild(wrap);
+      return wrap.querySelector("select");
+    };
+    const cpuSel = mk("cfg-vcpu", "vCPUs", cpuOpts, (v) => String(v));
+    const ramSel = mk("cfg-ram", "RAM", ramOpts, (v) => (v >= 1024 ? `${v / 1024} GiB` : `${v} MiB`));
+    vmConfig = {
+      vcpus: () => +cpuSel.value,
+      memMiB: () => +ramSel.value,
+      setEnabled: (on) => { cpuSel.disabled = !on; ramSel.disabled = !on; },
+    };
+  }
+
   const now = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
   const fmt = (ms) => (ms < 1000 ? Math.round(ms) + "ms" : (ms / 1000).toFixed(1) + "s");
   _runPromise = new Promise((res) => { _runResolve = res; });
@@ -156,6 +184,7 @@ export function mountShell(opts = {}) {
     runBtn.classList.add("primary");
     timer.textContent = "";
     timer.classList.remove("is-good", "is-bad");
+    vmConfig?.setEnabled(true); // vCPU/RAM editable again once stopped
     if (previewEl) { try { previewEl.src = "about:blank"; } catch (e) { /* ignore */ } }
     statusEl.textContent = statusText;
     statusWrap.classList.remove("is-good", "is-bad");
@@ -163,6 +192,7 @@ export function mountShell(opts = {}) {
 
   const start = () => {
     running = true;
+    vmConfig?.setEnabled(false); // vCPU/RAM are fixed at boot
     runBtn.textContent = "■ Stop";
     runBtn.title = "Stop the runtime";
     runBtn.classList.remove("primary");
@@ -342,6 +372,7 @@ export function mountShell(opts = {}) {
   // the runtime down in place instead of reloading.
   return {
     app, log, setStatus, setAddr, statusEl, logEl, outEl, previewEl, contentEl, toolbarEl, toggleFullscreen,
+    vmConfig, // { vcpus(), memMiB(), setEnabled(bool) } when mountShell({ vmConfig: true }); else null
     run: awaitRun,
     onStop: registerStop,
     // `ui.onRun(async () => { …body… })` — the re-runnable way: the body runs on each

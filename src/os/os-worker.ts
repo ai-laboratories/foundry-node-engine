@@ -19,7 +19,7 @@
 import { BlockClient } from "./block-channel";
 import { createStubMachine } from "./machines/stub-machine";
 import { createRv64Machine } from "./machines/rv64/machine";
-import { createWasmMachine } from "./machines/rv64/wasm-cpu";
+import { createWasmMachine, WasmRv64 } from "./machines/rv64/wasm-cpu";
 import type { Machine, MachineHost, MachineConfig, OsMainToWorker, OsWorkerToMain, OsWorkerInit } from "./os-engine";
 
 // --- environment-neutral messaging (mirrors engine-worker.ts) ------------
@@ -60,6 +60,33 @@ function exit(code: number): void {
   post({ type: "exit", code });
 }
 
+/**
+ * SMP secondary hart (M5d): run hart `hartId` over the VM's shared memory in this worker.
+ * It parks on `Atomics.wait` on its HSM status word until the kernel HSM-starts it (the core's
+ * `atomic.notify`), then runs in true parallel with the other harts. No devices/stdin — those
+ * are owned by hart 0; this worker is terminated by the host on stop.
+ */
+function startSecondary(config: MachineConfig, sharedMemory: WebAssembly.Memory, hartId: number): void {
+  try {
+    const memMiB = config.memMiB ?? 256;
+    const core = new WasmRv64(config.wasm!, (b) => post({ type: "console", data: Uint8Array.of(b) }), undefined, undefined, memMiB, sharedMemory);
+    core.initHart(hartId, memMiB); // → STOPPED (parked) until the kernel starts it
+    const status = new Int32Array(sharedMemory.buffer);
+    const idx = core.hsmStatusOffset() / 4;
+    const ipi = new Int32Array(sharedMemory.buffer);
+    const ipiIdx = (0xf8200 + hartId * 4) / 4; // this hart's IPI pending word
+    for (;;) {
+      const st = Atomics.load(status, idx);
+      if (st === 1) { Atomics.wait(status, idx, 1, 2000); continue; } // STOPPED → park (re-check every 2s)
+      if (st === 2) core.wakeHart(); // START_PENDING → begin at the SBI entry, S-mode
+      const r = core.run(2_000_000, 4n); // STARTED → run a chunk in true parallel
+      if (r === 2) Atomics.wait(ipi, ipiIdx, 0, 5); // WFI: idle → park until an IPI (or 5ms tick), don't burn a core
+    }
+  } catch (e) {
+    post({ type: "fault", kind: "core-panic", detail: "secondary hart " + hartId + ": " + String((e as Error)?.stack ?? e) });
+  }
+}
+
 function start(config: MachineConfig): void {
   if (!blockClient) {
     post({ type: "fault", kind: "core-panic", detail: "os-worker: start before block-channel init" });
@@ -93,8 +120,12 @@ function onMessage(raw: unknown): void {
     post({ type: "worker-ready" });
     return;
   }
-  if (m.type === "start") start(m.config);
-  else if (m.type === "stdin") {
+  if (m.type === "start") {
+    if (m.sharedMemory) m.config.sharedMemory = m.sharedMemory; // SMP: hart 0 over the shared memory
+    start(m.config);
+  } else if (m.type === "start-secondary") {
+    startSecondary(m.config, m.sharedMemory, m.hartId);
+  } else if (m.type === "stdin") {
     try {
       machine?.writeStdin(m.data);
     } catch (e) {

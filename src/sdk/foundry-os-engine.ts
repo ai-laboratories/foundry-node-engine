@@ -78,6 +78,7 @@ export class FoundryOsEngine {
       config.mac = opts.mac ?? (opts.net === "external" ? autoMac() : undefined);
       config.diskSectors = device.sectorCount; // virtio-blk capacity (0 = diskless)
       config.shareFiles = opts.shareFiles; // virtio-9p host share
+      config.vcpus = opts.vcpus; // SMP: ≥2 spawns one worker per hart over a shared memory
       if (!config.wasm) throw new Error("FoundryOsEngine: rv64-wasm needs `coreWasm` or `coreWasmUrl`");
       if (!config.kernelImage) throw new Error("FoundryOsEngine: rv64-wasm needs `kernelImage` or `kernelUrl`");
     }
