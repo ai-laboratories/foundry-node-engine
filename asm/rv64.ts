@@ -228,9 +228,12 @@ const O_RXBUF: usize = CTRL + 0x100; // UART rx ring storage, u8[1024] (clear of
 // PLIC arrays (shared; M5c adds per-hart contexts):
 const O_PLICPRIO: usize = CTRL + 0x500; // u32[128] source priorities
 const O_PLICPEND: usize = CTRL + 0x700; // u32[4] pending bitmap
-const O_PLICEN: usize = CTRL + 0x720; // u32[8] enable  [ctx*4+word]
-const O_PLICTHR: usize = CTRL + 0x760; // u32[2] per-context threshold
-const O_PLICCLM: usize = CTRL + 0x780; // u32[8] claimed [ctx*4+word]
+// M5c.4: PLIC contexts per (hart, priv) — QEMU-virt interleaving ctx = hart*2 + (S?1:0).
+// Sized for up to 4 harts = 8 contexts; the per-context arrays moved to CTRL+0x1000+ to fit.
+const NCTX = 8; // 4 harts × {M,S}
+const O_PLICEN: usize = CTRL + 0x1000; // u32[NCTX*4] enable  [ctx*4+word]
+const O_PLICTHR: usize = CTRL + 0x1100; // u32[NCTX] per-context threshold
+const O_PLICCLM: usize = CTRL + 0x1200; // u32[NCTX*4] claimed [ctx*4+word]
 @inline function plicPrio(i: i32): u32 { return load<u32>(O_PLICPRIO + (<usize>i << 2)); }
 @inline function setPlicPrio(i: i32, v: u32): void { store<u32>(O_PLICPRIO + (<usize>i << 2), v); }
 @inline function plicPend(i: i32): u32 { return load<u32>(O_PLICPEND + (<usize>i << 2)); }
@@ -384,10 +387,10 @@ function plicRead(off: u64): u64 {
   if (off >= 0x1000 && off < 0x2000) return plicPend(<i32>((off - 0x1000) / 4));
   if (off >= 0x2000 && off < 0x200000) {
     let ctx = <i32>((off - 0x2000) / 0x80); let word = <i32>(((off - 0x2000) % 0x80) / 4);
-    return ctx < 2 ? plicEnable(ctx * 4 + word) : 0;
+    return ctx < NCTX ? plicEnable(ctx * 4 + word) : 0;
   }
   let ctx = <i32>((off - 0x200000) / 0x1000); let within = (off - 0x200000) % 0x1000;
-  if (ctx >= 2) return 0;
+  if (ctx >= NCTX) return 0;
   if (within == 0) return plicThresh(ctx);
   if (within == 4) { let src = plicBest(ctx); if (src != 0) { plicSetPending(src, false); setPlicClaimed(ctx * 4 + (src >> 5), plicClaimed(ctx * 4 + (src >> 5)) | (1 << (src & 31))); } return src; }
   return 0;
@@ -397,11 +400,11 @@ function plicWrite(off: u64, val: u64): void {
   if (off < 0x1000) { let src = <i32>(off / 4); if (src != 0) setPlicPrio(src, v); return; }
   if (off >= 0x2000 && off < 0x200000) {
     let ctx = <i32>((off - 0x2000) / 0x80); let word = <i32>(((off - 0x2000) % 0x80) / 4);
-    if (ctx < 2) setPlicEnable(ctx * 4 + word, v); return;
+    if (ctx < NCTX) setPlicEnable(ctx * 4 + word, v); return;
   }
   if (off >= 0x200000) {
     let ctx = <i32>((off - 0x200000) / 0x1000); let within = (off - 0x200000) % 0x1000;
-    if (ctx >= 2) return;
+    if (ctx >= NCTX) return;
     if (within == 0) setPlicThresh(ctx, v);
     else if (within == 4) { let idx = ctx * 4 + (<i32>v >> 5); setPlicClaimed(idx, plicClaimed(idx) & ~(1 << (<i32>v & 31))); }
   }
@@ -1099,8 +1102,8 @@ function fma(insn: u32, kind: i32): void {
 // ===================================================================
 function computeMip(): u64 {
   let mip: u64 = 0;
-  if (plicPendingCtx(0)) mip |= MIP_MEIP;
-  if (plicPendingCtx(1)) mip |= MIP_SEIP;
+  if (plicPendingCtx(hartId * 2)) mip |= MIP_MEIP;     // this hart's M-mode PLIC context
+  if (plicPendingCtx(hartId * 2 + 1)) mip |= MIP_SEIP; // this hart's S-mode PLIC context
   if (softStip) mip |= MIP_STIP;
   if (softSsip) mip |= MIP_SSIP;
   return mip;
@@ -1395,9 +1398,9 @@ export function saveState(): i32 {
   for (let i = 0; i < 1024; i++) { store<u8>(STATE_BUF + stCur, <u8>rxbuf(i)); stCur += 1; }
   for (let i = 0; i < 128; i++) wv(<u64>plicPrio(i));
   for (let i = 0; i < 4; i++) wv(<u64>plicPend(i));
-  for (let i = 0; i < 8; i++) wv(<u64>plicEnable(i));
-  for (let i = 0; i < 2; i++) wv(<u64>plicThresh(i));
-  for (let i = 0; i < 8; i++) wv(<u64>plicClaimed(i));
+  for (let i = 0; i < 32; i++) wv(<u64>plicEnable(i));
+  for (let i = 0; i < 8; i++) wv(<u64>plicThresh(i));
+  for (let i = 0; i < 32; i++) wv(<u64>plicClaimed(i));
   wv(<u64>D.vnStatus); wv(<u64>D.vnDevFeatSel); wv(<u64>D.vnDrvFeatSel); wv(<u64>D.vnQueueSel); wv(<u64>D.vnInt);
   for (let i = 0; i < 2; i++) { wv(<u64>vnNum(i)); wv(<u64>vnReady(i)); wv(vnDesc(i)); wv(vnDriver(i)); wv(vnDevice(i)); wv(<u64>vnLastAvail(i)); }
   for (let i = 0; i < 6; i++) wv(<u64>macByte(i));
@@ -1423,9 +1426,9 @@ export function loadState(): void {
   for (let i = 0; i < 1024; i++) { setRxbuf(i, load<u8>(STATE_BUF + stCur)); stCur += 1; }
   for (let i = 0; i < 128; i++) setPlicPrio(i, <u32>rv());
   for (let i = 0; i < 4; i++) setPlicPend(i, <u32>rv());
-  for (let i = 0; i < 8; i++) setPlicEnable(i, <u32>rv());
-  for (let i = 0; i < 2; i++) setPlicThresh(i, <u32>rv());
-  for (let i = 0; i < 8; i++) setPlicClaimed(i, <u32>rv());
+  for (let i = 0; i < 32; i++) setPlicEnable(i, <u32>rv());
+  for (let i = 0; i < 8; i++) setPlicThresh(i, <u32>rv());
+  for (let i = 0; i < 32; i++) setPlicClaimed(i, <u32>rv());
   D.vnStatus = <u32>rv(); D.vnDevFeatSel = <u32>rv(); D.vnDrvFeatSel = <u32>rv(); D.vnQueueSel = <u32>rv(); D.vnInt = <u32>rv();
   for (let i = 0; i < 2; i++) { setVnNum(i, <u32>rv()); setVnReady(i, <u32>rv()); setVnDesc(i, rv()); setVnDriver(i, rv()); setVnDevice(i, rv()); setVnLastAvail(i, <u32>rv()); }
   for (let i = 0; i < 6; i++) store<u32>(O_MAC + (<usize>i << 2), <u32>rv());
