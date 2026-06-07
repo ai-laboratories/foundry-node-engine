@@ -28,6 +28,10 @@
       "import": "./dist/worker-thread.js",
       "default": "./dist/worker-thread.js"
     },
+    "./os-worker": {
+      "import": "./dist/os-worker.js",
+      "default": "./dist/os-worker.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -41,7 +45,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "prepare": "tsup",
-    "prepublishOnly": "tsup"
+    "prepublishOnly": "tsup",
+    "build:wasm": "asc asm/rv64.ts --config asm/asconfig.json --target release && cp src/os/machines/rv64/rv64-core.wasm examples/os-terminal/rv64-core.wasm"
   },
   "dependencies": {
     "@noble/ciphers": "^2.2.0",
@@ -73,6 +78,7 @@
     "@tybys/wasm-util": "^0.10.2",
     "@types/node": "^25.0.0",
     "@types/ws": "^8.18.1",
+    "assemblyscript": "^0.28.18",
     "esbuild": "^0.28.0",
     "esbuild-plugin-polyfill-node": "^0.3.0",
     "fake-indexeddb": "^6.2.5",

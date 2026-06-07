@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="https://esm.sh/@xterm/xterm@5.5.0/css/xterm.css" />
+    <style>
+      #ff-content { padding: 0; overflow: hidden; min-height: 480px; display: flex; flex-direction: column; }
+      #ff-content .xterm { flex: 1; }
+      #ff-content .xterm-viewport { border-radius: 0 0 var(--radius) var(--radius); }
+      .xterm-screen canvas { border-radius: 0 0 var(--radius) var(--radius); }
+      #term-wrap { flex: 1; padding: 12px; background: transparent; }
+      #vm-bar { display: flex; gap: 6px; align-items: center; padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); flex-wrap: wrap; }
+      #vm-bar button { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 7px; border: 1px solid rgba(94,234,212,0.25); background: rgba(94,234,212,0.08); color: var(--teal, #5eead4); cursor: pointer; }
+      #vm-bar button:hover { background: rgba(94,234,212,0.16); }
+      #vm-bar button:disabled { opacity: 0.4; cursor: default; }
+      #vm-bar .sep { flex: 1; }
+      #vm-bar .note { font-size: 10.5px; color: var(--dim, #93a0b8); }
+    </style>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      // A real STOCK riscv64 Linux + BusyBox booting on FoundryOS (a clean-room RV64
+      // emulator → WASM) inside a Web Worker — with networking (virtio-net + an
+      // in-worker NAT → fetch) AND full VM snapshots: save/restore/download the whole
+      // machine (CPU + devices + RAM) and resume across a page refresh.
+      import { FoundryOsEngine, createInlineWorker } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+      import { Terminal } from "https://esm.sh/@xterm/xterm@5.5.0";
+      import { FitAddon } from "https://esm.sh/@xterm/addon-fit@0.10.0";
+
+      const ui = mountShell({
+        title: "Linux (RISC-V) terminal",
+        eyebrow: "FoundryOS · OS-in-a-worker",
+        subtitle:
+          "Stock <b>riscv64 Linux 6.11 + BusyBox</b> in a Web Worker on <b>FoundryOS</b>. It has " +
+          "<b>networking</b> (<code>wget http://…</code> reaches the real internet) and <b>VM snapshots</b> — " +
+          "<b>Save</b> freezes the whole machine to your browser so a <b>refresh resumes</b> it instead of " +
+          "rebooting; <b>Download</b>/<b>Upload</b> move that snapshot as a file; <b>Reset</b> wipes it.",
+        tags: ["Linux", "RISC-V", "WASM", "networking", "snapshot", "resume"],
+        layout: "custom",
+      });
+
+      const MEM_MIB = 256;       // guest RAM (up to 2048 is supported; bigger ⇒ bigger snapshots)
+      const SNAP_KEY = "os-terminal-vm";
+
+      // ── a tiny IndexedDB store for one VM snapshot ({ cpu, ram }) ──────────
+      const idb = {
+        db: null,
+        async open() {
+          if (this.db) return this.db;
+          this.db = await new Promise((res, rej) => {
+            const r = indexedDB.open("foundryos-snapshots", 1);
+            r.onupgradeneeded = () => r.result.createObjectStore("vm");
+            r.onsuccess = () => res(r.result);
+            r.onerror = () => rej(r.error);
+          });
+          return this.db;
+        },
+        async get(k) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("vm").objectStore("vm").get(k); t.onsuccess = () => res(t.result || null); t.onerror = () => rej(t.error); }); },
+        async put(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("vm", "readwrite").objectStore("vm").put(v, k); t.onsuccess = () => res(); t.onerror = () => rej(t.error); }); },
+        async del(k) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("vm", "readwrite").objectStore("vm").delete(k); t.onsuccess = () => res(); t.onerror = () => rej(t.error); }); },
+      };
+      // VmSnapshot ⇄ a single ArrayBuffer file: [magic 'FVM1'][cpuLen u32][cpu][ram]
+      const snapToBlob = (s) => { const head = new Uint8Array(8); new DataView(head.buffer).setUint32(0, 0x4656_4d31); new DataView(head.buffer).setUint32(4, s.cpu.length); return new Blob([head, s.cpu, s.ram], { type: "application/octet-stream" }); };
+      const snapFromBuf = (buf) => { const u = new Uint8Array(buf); const dv = new DataView(buf); const cpuLen = dv.getUint32(4); return { cpu: u.subarray(8, 8 + cpuLen), ram: u.subarray(8 + cpuLen) }; };
+
+      ui.onRun(async () => {
+        const C = { dim: "\x1b[90m", teal: "\x1b[36m", grn: "\x1b[32m", red: "\x1b[31m", yel: "\x1b[33m", bold: "\x1b[1m", rst: "\x1b[0m" };
+        const panel = ui.contentEl;
+        const head = document.createElement("div");
+        head.className = "ff-panel-head";
+        head.innerHTML = `<span class="lbl">linux console (ttyS0)</span><span style="font-size:10.5px;color:var(--teal);">riscv64 · WASM · ${MEM_MIB} MiB</span>`;
+        panel.appendChild(head);
+
+        // ── the VM snapshot toolbar ──────────────────────────────────────────
+        const bar = document.createElement("div");
+        bar.id = "vm-bar";
+        bar.innerHTML =
+          `<button id="vm-save" title="Freeze the whole VM into your browser; a page refresh resumes it">💾 Save state</button>` +
+          `<button id="vm-dl" title="Download the VM snapshot as a file">⬇ Download</button>` +
+          `<button id="vm-up" title="Restore a VM snapshot from a file">⬆ Upload</button>` +
+          `<button id="vm-reset" title="Wipe the saved snapshot and reboot fresh">↻ Reset</button>` +
+          `<span class="sep"></span><span class="note" id="vm-note"></span>` +
+          `<input id="vm-file" type="file" accept=".vmsnap,application/octet-stream" style="display:none" />`;
+        panel.appendChild(bar);
+        const $ = (id) => bar.querySelector(id);
+        const note = (t) => ($("#vm-note").textContent = t);
+
+        const wrap = document.createElement("div");
+        wrap.id = "term-wrap";
+        panel.appendChild(wrap);
+
+        const term = new Terminal({
+          cursorBlink: true, fontSize: 13, convertEol: true,
+          fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace',
+          theme: { background: "#020408", foreground: "#e9eef7", cursor: "#5eead4", green: "#4ade80", cyan: "#5eead4", red: "#fb7185", yellow: "#fbbf24" },
+        });
+        const fit = new FitAddon();
+        term.loadAddon(fit);
+        term.open(wrap);
+        fit.fit();
+        addEventListener("resize", () => fit.fit());
+
+        if (!self.crossOriginIsolated) {
+          term.writeln(C.yel + "⚠ not cross-origin isolated — run via `node examples/serve.js`" + C.rst);
+          ui.setStatus("not cross-origin isolated", "bad");
+          return;
+        }
+
+        // ── fetch assets (the committed WASM core + a stock kernel Image + initramfs) ──
+        const fetchBytes = async (u) => { const r = await fetch(u, { cache: "force-cache" }); if (!r.ok) throw Object.assign(new Error(`${u} → ${r.status}`), { status: r.status }); return new Uint8Array(await r.arrayBuffer()); };
+        ui.setStatus("fetching kernel + rootfs…");
+        let coreWasm, kernelImage, initramfs, osWorkerSrc;
+        try {
+          [coreWasm, osWorkerSrc] = await Promise.all([fetchBytes("./rv64-core.wasm"), fetch("/dist/os-worker.js").then((r) => r.text())]);
+          [kernelImage, initramfs] = await Promise.all([fetchBytes("./Image"), fetchBytes("./initramfs.cpio")]);
+        } catch (e) {
+          term.writeln(C.red + C.bold + "Missing boot image." + C.rst + " " + C.dim + (e.message || e) + C.rst);
+          term.writeln(C.teal + "This example needs a stock riscv64 kernel `Image` + a BusyBox `initramfs.cpio` in " + C.grn + "examples/os-terminal/" + C.rst + C.teal + " — see the README." + C.rst);
+          ui.setStatus("kernel image missing — see the console", "bad");
+          return;
+        }
+
+        // is there a saved VM snapshot to resume from?
+        const saved = await idb.get(SNAP_KEY).catch(() => null);
+
+        ui.setStatus(saved ? "resuming saved VM…" : "booting Linux kernel… (~10s)");
+        term.writeln(C.teal + C.bold + "FoundryOS" + C.rst + C.dim + (saved ? " · resuming your saved VM…" : " · booting stock riscv64 Linux…") + C.rst);
+
+        const os = await FoundryOsEngine.boot({
+          backend: "rv64-wasm", memMiB: MEM_MIB, coreWasm, kernelImage, initramfs,
+          net: true, netProxy: "/__net__?url=",
+          bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
+          osWorkerFactory: () => createInlineWorker(osWorkerSrc),
+        });
+        ui.onStop(() => { clearInterval(autosave); try { os.kill(); } catch (e) {} });
+        os.bindTerminal(term);
+
+        // resume: once the machine is up, overwrite it with the saved snapshot
+        let resumed = false;
+        os.onReady(async () => {
+          if (saved && !resumed) {
+            resumed = true;
+            try { await os.restoreVm(saved); term.writeln("\r\n" + C.teal + "[resumed from your saved snapshot — press Enter]" + C.rst); note("resumed from a saved snapshot"); ui.setStatus("resumed — type a command", "good"); }
+            catch (e) { term.writeln("\r\n" + C.red + "[resume failed: " + (e.message || e) + "]" + C.rst); }
+          } else {
+            ui.setStatus("kernel running — driver init…");
+          }
+        });
+
+        let shellUp = false; const dec = new TextDecoder(); let buf = "";
+        os.onStdout((c) => { buf += dec.decode(c, { stream: true }); if (!shellUp && /~ #/.test(buf)) { shellUp = true; if (!saved) ui.setStatus("Linux booted — type a command (try wget http://example.com)", "good"); } });
+        os.onError((f) => { term.writeln("\r\n" + C.red + `[fault ${f.kind}] ${f.detail}` + C.rst); ui.setStatus("kernel fault — see console", "bad"); });
+        os.onExit(() => { clearInterval(autosave); term.writeln("\r\n" + C.teal + "[machine halted]" + C.rst); ui.setStatus("halted", "bad"); });
+
+        // ── toolbar actions ──────────────────────────────────────────────────
+        const saveState = async (label = "Save state") => {
+          note("snapshotting…"); $("#vm-save").disabled = true;
+          try { const snap = await os.snapshotVm(); await idb.put(SNAP_KEY, snap); note(`saved (${(snap.ram.length / 1048576) | 0} MiB) · refresh to resume`); return snap; }
+          finally { $("#vm-save").disabled = false; }
+        };
+        $("#vm-save").onclick = () => saveState();
+        $("#vm-dl").onclick = async () => {
+          note("snapshotting…");
+          const snap = await os.snapshotVm();
+          const a = document.createElement("a"); a.href = URL.createObjectURL(snapToBlob(snap)); a.download = "linux-vm.vmsnap"; a.click(); URL.revokeObjectURL(a.href);
+          note(`downloaded ${(snap.ram.length / 1048576) | 0} MiB`);
+        };
+        $("#vm-up").onclick = () => $("#vm-file").click();
+        $("#vm-file").onchange = async (e) => {
+          const file = e.target.files[0]; if (!file) return;
+          note("restoring…");
+          try { await os.restoreVm(snapFromBuf(await file.arrayBuffer())); term.writeln("\r\n" + C.teal + "[restored from " + file.name + " — press Enter]" + C.rst); note("restored from " + file.name); }
+          catch (err) { note("restore failed: " + (err.message || err)); }
+          e.target.value = "";
+        };
+        $("#vm-reset").onclick = async () => { await idb.del(SNAP_KEY).catch(() => {}); note("wiped — rebooting…"); clearInterval(autosave); location.reload(); };
+
+        // auto-save periodically so a refresh resumes recent state (snapshots are big — keep it gentle)
+        const autosave = setInterval(() => { if (shellUp || resumed) saveState().catch(() => {}); }, 45000);
+        term.focus();
+      });
+    </script>
+  </body>
+</html>

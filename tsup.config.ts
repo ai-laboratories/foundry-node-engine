@@ -51,6 +51,7 @@ export default defineConfig([
       browser: "src/index.ts", // → dist/browser.js (the SDK + everything)
       "engine-worker": "src/threading/engine-worker.ts", // → child_process.spawn('node') workers
       "worker-thread": "src/threading/worker-thread-entry.ts", // → worker_threads.Worker
+      "os-worker": "src/os/os-worker.ts", // → FoundryOS machine worker (boots the OS backend)
     },
     format: ["esm"],
     target: "es2022",

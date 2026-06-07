@@ -1,3 +1,6 @@
 node_modules
 dist
 *.tsbuildinfo
+
+# downloaded stock kernel/rootfs + boot harness scratch (large, not committed)
+test-images/

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="https://esm.sh/@xterm/xterm@5.5.0/css/xterm.css" />
+    <style>
+      #ff-content { padding: 0; overflow: hidden; min-height: 460px; display: flex; flex-direction: column; }
+      #ff-content .xterm { flex: 1; }
+      #ff-content .xterm-viewport { border-radius: 0 0 var(--radius) var(--radius); }
+      .xterm-screen canvas { border-radius: 0 0 var(--radius) var(--radius); }
+      #term-wrap { flex: 1; padding: 12px; background: transparent; }
+    </style>
+  </head>
+  <body>
+    <script src="../lib/debug.js"></script>
+    <script type="module">
+      // The DUAL MODEL (M3): one xterm, two runtimes — the FoundryNodeEngine Node.js
+      // runtime AND a FoundryOS Linux VM — both in workers in this one tab. Type at
+      // the FNE shell; type `os` to boot Linux and hand the terminal to it; Ctrl-]
+      // to detach back to Node.
+      import { FoundryNodeEngine, FoundryOsEngine, createInlineWorker, DualTerminal, registerOsCommand } from "/dist/browser.js";
+      import { mountShell } from "../lib/shell.js";
+      import { Terminal } from "https://esm.sh/@xterm/xterm@5.5.0";
+      import { FitAddon } from "https://esm.sh/@xterm/addon-fit@0.10.0";
+
+      const ui = mountShell({
+        title: "Dual model — Node + Linux in one terminal",
+        eyebrow: "FoundryNodeEngine + FoundryOS",
+        subtitle:
+          "Two runtimes in <b>one tab, one terminal</b>: the <b>FoundryNodeEngine</b> Node.js shell " +
+          "(coreutils + <code>node</code>) <b>and</b> a real <b>riscv64 Linux</b> VM on <b>FoundryOS</b>. " +
+          "Type at the Node shell; run <code>os</code> (or <code>linux</code>) to boot Linux and attach the " +
+          "terminal to it; press <code>Ctrl-]</code> to detach back to Node. The two engines run in separate workers.",
+        tags: ["dual model", "Node", "Linux", "RISC-V", "one terminal"],
+        layout: "custom",
+      });
+
+      ui.onRun(async () => {
+        const panel = ui.contentEl;
+        const head = document.createElement("div");
+        head.className = "ff-panel-head";
+        head.innerHTML = `<span class="lbl">node + linux</span><span style="font-size:10.5px;color:var(--teal);">js-in-worker + os-in-worker</span>`;
+        panel.appendChild(head);
+        const wrap = document.createElement("div");
+        wrap.id = "term-wrap";
+        panel.appendChild(wrap);
+
+        const term = new Terminal({
+          cursorBlink: true, fontSize: 13, convertEol: true,
+          fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace',
+          theme: { background: "#020408", foreground: "#e9eef7", cursor: "#5eead4", green: "#4ade80", cyan: "#5eead4", red: "#fb7185", yellow: "#fbbf24" },
+        });
+        const fit = new FitAddon();
+        term.loadAddon(fit);
+        term.open(wrap);
+        fit.fit();
+        addEventListener("resize", () => fit.fit());
+        const C = { dim: "\x1b[90m", teal: "\x1b[36m", grn: "\x1b[32m", yel: "\x1b[33m", rst: "\x1b[0m" };
+
+        if (!self.crossOriginIsolated) {
+          term.writeln(C.yel + "⚠ not cross-origin isolated — run via `node examples/serve.js`" + C.rst);
+          ui.setStatus("not cross-origin isolated", "bad");
+          return;
+        }
+
+        ui.setStatus("booting the Node runtime…");
+        const [engineWorkerSrc, osWorkerSrc] = await Promise.all([
+          fetch("/dist/engine-worker.js").then((r) => r.text()),
+          fetch("/dist/os-worker.js").then((r) => r.text()),
+        ]);
+
+        // 1) the FoundryNodeEngine shell (active by default)
+        const fp = await FoundryNodeEngine.boot({
+          engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+          files: { "/app/hello.js": "console.log('Hello from Node — now try the `os` command!');" },
+        });
+        ui.onStop(() => { try { fp.dispose(); } catch (e) {} });
+        const session = fp.createTerminal({ prompt: "\x1b[36mnode\x1b[0m \x1b[90m$\x1b[0m " });
+
+        // 2) the dual-model mux: one xterm ↔ {shell, OS}
+        const dual = new DualTerminal({
+          out: (d) => term.write(d),
+          shell: session,
+          onSwitch: (active) => ui.setStatus(active === "os" ? "Linux VM — Ctrl-] to detach" : "Node shell · type `os` for Linux", "good"),
+        });
+        term.onData((d) => dual.input(d));
+
+        // 3) the `os` command: lazily fetch the OS assets, boot Linux, attach.
+        let osAssets = null;
+        const loadOsAssets = async () => {
+          if (osAssets) return osAssets;
+          term.writeln(C.dim + "[fetching the Linux kernel + rootfs…]" + C.rst);
+          const fetchBytes = async (u) => new Uint8Array(await (await fetch(u, { cache: "force-cache" })).arrayBuffer());
+          osAssets = {
+            coreWasm: await fetchBytes("../os-terminal/rv64-core.wasm"),
+            kernelImage: await fetchBytes("../os-terminal/Image"),
+            initramfs: await fetchBytes("../os-terminal/initramfs.cpio"),
+          };
+          return osAssets;
+        };
+        registerOsCommand(dual, session, async () => {
+          const a = await loadOsAssets();
+          return FoundryOsEngine.boot({
+            backend: "rv64-wasm", memMiB: 256, ...a,
+            net: true, netProxy: "/__net__?url=",
+            bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
+            osWorkerFactory: () => createInlineWorker(osWorkerSrc),
+          });
+        });
+
+        term.writeln(C.teal + "FoundryNodeEngine" + C.rst + C.dim + " + " + C.rst + C.teal + "FoundryOS" + C.rst + C.dim + " — the dual model." + C.rst);
+        term.writeln(C.dim + "Node shell ready. Try " + C.rst + C.grn + "node /app/hello.js" + C.rst + C.dim + ", then " + C.rst + C.grn + "os" + C.rst + C.dim + " to boot Linux." + C.rst);
+        ui.setStatus("Node shell · type `os` for Linux", "good");
+        term.focus();
+      });
+    </script>
+  </body>
+</html>

@@ -235,3 +235,51 @@ export {
   defaultSnapshotStore,
 } from "./sdk/persistence";
 export type { SnapshotStore } from "./sdk/persistence";
+
+// --- FoundryOS — the OS-in-a-worker engine (clean-room; see docs/os-engine-plan.md)
+// M0: the backend-agnostic glue (host + SAB block-channel + COW disk + console +
+// overlay persistence), proven against a throwaway "stub" backend. The clean-room
+// RV64 Linux VM plugs into the same seam at M1.
+export { FoundryOsEngine } from "./sdk/foundry-os-engine";
+export { OsVmHost } from "./os/os-vm-host";
+export { BlockDevice, deviceFromSpec } from "./os/block-device";
+export { BlockClient, startBlockServer } from "./os/block-channel";
+export type { BlockBackend } from "./os/block-channel";
+export { ConsoleSink } from "./os/console-bridge";
+export { OS_SECTOR_SIZE } from "./os/os-engine";
+// The clean-room RV64 WASM core (boots stock riscv64 Linux to a shell) + its
+// loader and the worker-backend adapter.
+export { WasmRv64, bootLinuxWasm, createWasmMachine } from "./os/machines/rv64/wasm-cpu";
+export type { WasmBootOptions, WasmLinuxMachine, VmSnapshot } from "./os/machines/rv64/wasm-cpu";
+export { bootLinux } from "./os/machines/rv64/boot"; // TS reference boot
+export { buildDtb } from "./os/machines/rv64/dtb";
+export { Slirp } from "./os/machines/rv64/net-slirp"; // user-space NAT (HTTP-over-fetch)
+export type { SlirpOptions } from "./os/machines/rv64/net-slirp";
+export { P9Server } from "./os/machines/rv64/p9-server"; // 9P2000.L server (MemoryVolume mount)
+export { VirtualRouter } from "./os/machines/rv64/net-router"; // NAT router/gateway for a multi-VM LAN
+export type { VirtualRouterOptions } from "./os/machines/rv64/net-router";
+// The dual model: multiplex one xterm between the FNE Node runtime and FoundryOS.
+export { DualTerminal, registerOsCommand } from "./sdk/dual-terminal";
+export type { DualTerminalOptions, ShellLike, OsLike } from "./sdk/dual-terminal";
+export type {
+  OsBootOptions,
+  OsHandle,
+  OsFault,
+  OsFaultKind,
+  OsBlockDeviceSpec,
+  OsMountSpec,
+  TerminalLike,
+  Machine,
+  MachineHost,
+  MachineConfig,
+  MachineFactory,
+} from "./os/os-engine";
+export {
+  MemoryOsSnapshotStore,
+  IndexedDbOsSnapshotStore,
+  defaultOsSnapshotStore,
+  makeSnapshot,
+  serializeOverlay,
+  deserializeOverlay,
+} from "./os/snapshot";
+export type { OsSnapshot, OsSnapshotStore, OsDeviceOverlay } from "./os/snapshot";

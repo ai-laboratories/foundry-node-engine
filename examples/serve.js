@@ -58,6 +58,9 @@ const GALLERY = [
     items: [
       { slug: "basic", icon: "📦", title: "Basic", desc: "Boot the runtime, write files into the virtual FS, and run a Node script.", tags: ["VFS", "require()", "stdout"] },
       { slug: "terminal", icon: "⌨️", title: "Terminal", desc: "A real interactive shell (xterm): coreutils + node + npm + git, pipes and redirects — plus a custom `ping` that hits any website or a spawned Express worker.", tags: ["xterm", "shell", "ping", "spawn worker", "Express"] },
+      { slug: "os-terminal", icon: "🐧", title: "Linux (RISC-V) terminal", desc: "Boot a real STOCK riscv64 Linux + BusyBox inside a worker on FoundryOS — a clean-room RV64 emulator compiled to WASM — and run shell commands. (Provide a kernel Image + initramfs; see the README.)", tags: ["Linux", "RISC-V", "WASM", "busybox", "OS-in-worker"] },
+      { slug: "dual-terminal", icon: "🔀", title: "Dual model — Node + Linux", desc: "One xterm, two runtimes: the FoundryNodeEngine Node.js shell AND a riscv64 Linux VM (FoundryOS), each in its own worker. Type `os` to boot Linux and attach; Ctrl-] to detach back to Node. (Uses the os-terminal kernel image.)", tags: ["dual model", "Node", "Linux", "one terminal"] },
+      { slug: "two-vms", icon: "🕸️", title: "Two VMs + a virtual router", desc: "Two riscv64 Linux VMs, each in its own worker (its own CPU core), on one in-browser virtual router (a NAT gateway: DHCP/DNS/NAT + L2 switching). Distinct DHCP IPs (10.0.2.15/.16); they ping/serve each other + reach the internet through the router's NAT. (Uses the os-terminal kernel image.)", tags: ["multi-VM", "virtual LAN", "DHCP", "2 cores"] },
       { slug: "custom-commands", icon: "🛠️", title: "Custom commands", desc: "Register your own CLI commands the in-tab shell can execute.", tags: ["shell", "CLI"] },
       { slug: "npm-install", icon: "📥", title: "npm install", desc: "Install real packages from the npm registry into the in-browser FS.", tags: ["npm", "registry"] },
       { slug: "git", icon: "🔱", title: "git, in the tab", desc: "A clean-room git running on the in-browser VFS: init, add, commit, diff and log, no backend.", tags: ["git", "VFS", "version control"] },
@@ -158,6 +161,28 @@ function isolation(headers) {
 
 createServer((req, res) => {
   let url = req.url.split("?")[0];
+
+  // Same-origin CORS proxy for the `os-terminal` example's guest networking: the
+  // in-tab NAT can't read cross-origin responses (no CORS headers), so it routes
+  // HTTP egress through here — `/__net__?url=<encoded>` — and we fetch server-side.
+  if (url === "/__net__") {
+    const target = new URL(req.url, "http://localhost").searchParams.get("url");
+    if (!target) {
+      res.writeHead(400, isolation({ "Content-Type": "text/plain" }));
+      return res.end("missing ?url=");
+    }
+    fetch(target, { redirect: "follow" })
+      .then(async (r) => {
+        const body = Buffer.from(await r.arrayBuffer());
+        res.writeHead(r.status, isolation({ "Content-Type": r.headers.get("content-type") || "application/octet-stream" }));
+        res.end(body);
+      })
+      .catch((e) => {
+        res.writeHead(502, isolation({ "Content-Type": "text/plain" }));
+        res.end("proxy error: " + (e?.message || e));
+      });
+    return;
+  }
 
   // The service worker, generated, served at root scope with a JS content-type.
   if (url === "/__sw__.js") {
