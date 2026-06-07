@@ -1354,6 +1354,7 @@ export function wakeHart(): void {
   pc = load<u64>(base + 8);
   setX(10, <u64>hartId);     // a0 = hartid
   setX(11, load<u64>(base + 16)); // a1 = opaque
+  medeleg = 0xb1ff; mideleg = 0x222; // SBI gives each hart S-mode trap delegation (cf. setupBoot)
   priv = 1;                  // S-mode
   hsmSetStatus(hartId, HSM_STARTED);
 }

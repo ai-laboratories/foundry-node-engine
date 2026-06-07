@@ -276,6 +276,11 @@ export interface WasmBootOptions {
   block?: BlockBackend;
   /** An FNE MemoryVolume to share into the guest over virtio-9p (M4); mount tag "fnevol". */
   share?: MemoryVolume;
+  /** SMP (M5c): number of harts. Default 1. The DTB declares N cpus; secondary harts are
+   *  started by the kernel via SBI HSM and run on their own `WasmRv64` over `sharedMemory`. */
+  vcpus?: number;
+  /** A pre-created shared memory to boot hart 0 into (so secondary harts can share it). */
+  sharedMemory?: WebAssembly.Memory;
 }
 
 export interface WasmLinuxMachine {
@@ -296,7 +301,7 @@ export interface WasmLinuxMachine {
 export function bootLinuxWasm(opts: WasmBootOptions): WasmLinuxMachine {
   const memMiB = opts.memMiB ?? 256;
   const ticks = opts.ticksPerInsn ?? 4n;
-  const core = new WasmRv64(opts.wasm, opts.onConsole, opts.onNetTx, opts.block, memMiB);
+  const core = new WasmRv64(opts.wasm, opts.onConsole, opts.onNetTx, opts.block, memMiB, opts.sharedMemory);
   core.init(memMiB);
   if (opts.mac) core.setNetMac(opts.mac);
   if (opts.block) core.setBlkCapacity(opts.block.sectors);
@@ -323,6 +328,7 @@ export function bootLinuxWasm(opts: WasmBootOptions): WasmLinuxMachine {
       initrdEnd,
       hasBlock: !!opts.block,
       hasP9: !!opts.share,
+      nCpus: opts.vcpus ?? 1,
     }),
   );
   core.setupBoot(dtbAddr);

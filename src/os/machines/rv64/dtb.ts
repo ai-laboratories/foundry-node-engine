@@ -69,6 +69,8 @@ export interface DtbOptions {
   initrdEnd: bigint;
   timebaseFreq?: number;
   plicNdev?: number;
+  /** Number of harts/CPUs (SMP). Default 1. Emits cpu@0..N-1 + per-hart CLINT/PLIC contexts. */
+  nCpus?: number;
   /** Include the virtio-blk node (a persistent disk at 0x10002000, IRQ 2). */
   hasBlock?: boolean;
   /** Include the virtio-9p node (a host filesystem share at 0x10003000, IRQ 3). */
@@ -135,25 +137,30 @@ export function buildDtb(opts: DtbOptions): Uint8Array {
   prop("reg", reg64(opts.memBase, opts.memSize));
   end();
 
+  // SMP: cpu@0..N-1, each with its own cpu-intc. Phandles: cpu = 200+h, cpu-intc = 100+h.
+  const nCpus = Math.max(1, opts.nCpus ?? 1);
+  const intc = (h: number): number => 100 + h; // referenced by CLINT/PLIC interrupts-extended
   begin("cpus");
   prop("#address-cells", cells([1]));
   prop("#size-cells", cells([0]));
   prop("timebase-frequency", cells([tb]));
-  begin("cpu@0");
-  prop("phandle", cells([1]));
-  prop("device_type", str("cpu"));
-  prop("reg", cells([0]));
-  prop("status", str("okay"));
-  prop("compatible", str("riscv"));
-  prop("riscv,isa", str("rv64imafdc"));
-  prop("mmu-type", str("riscv,sv39"));
-  begin("interrupt-controller");
-  prop("#interrupt-cells", cells([1]));
-  prop("interrupt-controller", new Uint8Array(0));
-  prop("compatible", str("riscv,cpu-intc"));
-  prop("phandle", cells([2]));
-  end();
-  end();
+  for (let h = 0; h < nCpus; h++) {
+    begin(`cpu@${h}`);
+    prop("phandle", cells([200 + h]));
+    prop("device_type", str("cpu"));
+    prop("reg", cells([h])); // hartid
+    prop("status", str("okay")); // all online-able; the kernel brings up secondaries via SBI HSM
+    prop("compatible", str("riscv"));
+    prop("riscv,isa", str("rv64imafdc"));
+    prop("mmu-type", str("riscv,sv39"));
+    begin("interrupt-controller");
+    prop("#interrupt-cells", cells([1]));
+    prop("interrupt-controller", new Uint8Array(0));
+    prop("compatible", str("riscv,cpu-intc"));
+    prop("phandle", cells([intc(h)]));
+    end();
+    end();
+  }
   end();
 
   begin("soc");
@@ -165,7 +172,10 @@ export function buildDtb(opts: DtbOptions): Uint8Array {
   begin("clint@2000000");
   prop("compatible", strlist(["sifive,clint0", "riscv,clint0"]));
   prop("reg", reg64(0x2000000n, 0x10000n));
-  prop("interrupts-extended", cells([2, 3, 2, 7]));
+  // per hart: <&cpuN_intc msip=3 &cpuN_intc mtip=7>
+  const clintIe: number[] = [];
+  for (let h = 0; h < nCpus; h++) clintIe.push(intc(h), 3, intc(h), 7);
+  prop("interrupts-extended", cells(clintIe));
   end();
 
   begin("plic@c000000");
@@ -176,7 +186,10 @@ export function buildDtb(opts: DtbOptions): Uint8Array {
   prop("compatible", strlist(["sifive,plic-1.0.0", "riscv,plic0"]));
   prop("#address-cells", cells([0]));
   prop("#interrupt-cells", cells([1]));
-  prop("interrupts-extended", cells([2, 11, 2, 9])); // cpu-intc: M-ext=11, S-ext=9
+  // per hart, in PLIC-context order: <&cpuN_intc M-ext=11 &cpuN_intc S-ext=9>
+  const plicIe: number[] = [];
+  for (let h = 0; h < nCpus; h++) plicIe.push(intc(h), 11, intc(h), 9);
+  prop("interrupts-extended", cells(plicIe));
   end();
 
   begin("serial@10000000");
