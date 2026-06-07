@@ -22,6 +22,8 @@
               "Reload the page to see the visit counter grow.",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       const log = ui.log;
 
       // ── toolbar buttons (rendered above the console by ff-status, so we
@@ -49,6 +51,7 @@
 
         log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ files: { "/app/.keep": "" } });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         log("booted ✓", "info");
 
         // ── restore ──────────────────────────────────────────────────────
@@ -111,6 +114,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

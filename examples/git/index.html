@@ -18,6 +18,8 @@
         tags: ["git", "VFS", "object store", "packfiles", "diff / log"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -33,6 +35,7 @@
             "/app/index.js": "console.log('hello, v1');\n",
           },
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         const sh = fp.getEngine().getShell();
         const run = async (cmd) => {
           log("$ " + cmd, "info");
@@ -64,6 +67,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

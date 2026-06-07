@@ -9,11 +9,12 @@
   <body>
     <script src="../lib/debug.js"></script>
     <script type="module">
-      import { FoundryNodeEngine, createInlineWorker, previewUrl } from "/dist/browser.js";
+      import { FoundryNodeEngine, createInlineWorker, previewUrl, IndexedDbSnapshotStore } from "/dist/browser.js";
       import { mountShell } from "../lib/shell.js";
       import { loadFiles } from "../lib/seed.js";
       import { bindRuntimeToServiceWorker } from "../lib/sw-bind.js";
       import { makeBatchedLog } from "../lib/log.js";
+      import { createPersistence } from "../lib/persist.js";
 
       const ui = mountShell({
         title: "Vite + React + Express + SQLite",
@@ -27,6 +28,8 @@
         addr: "http://localhost:5173/ · in-tab preview",
         note: "<b>Status-surfacing harness.</b> Real dev-server boots are iterative, the log shows exactly how far it gets. Working = the projects app renders in the frame and submissions persist to SQLite.",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
 
       // Batched renderer, full per-line narration without layout thrash,
       // so the FP_WORKER_TRACE flood from both workers stays smooth.
@@ -61,17 +64,89 @@
           swUrl: "/__sw__.js",
           files,
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+          // No-LRU IndexedDB store: a large node_modules snapshot shouldn't pay the
+          // default store's extra in-memory structuredClone.
+          snapshotStore: new IndexedDbSnapshotStore(),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
         fp.on("port", (port, type) => log(`[port] ${type} :${port}`, "dim"));
 
-        setStatus("npm install vite + react + express + sql.js … (real install, can take a while)");
-        log("$ npm install vite @vitejs/plugin-react react react-dom express sql.js", "info");
-        // @vitejs/plugin-react gives React Fast Refresh (state-preserving HMR).
-        const inst = await fp.install(["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19", "express", "sql.js"]);
-        if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
-        log("install done ✓", "stdout");
+        // ── temporary persistence ───────────────────────────────────────────
+        // node_modules rides the big VFS snapshot (so a refresh skips the install);
+        // the SQLite DB at /project/projects.db rides a SMALL side blob saved on
+        // every change (so submissions survive a refresh without re-snapshotting
+        // node_modules). Survives refreshes while you stay; expires after 5 min away
+        // or on Reset.
+        const DB_PATH = "/project/projects.db";
+        const persist = createPersistence({ key: location.pathname, ttlMs: 5 * 60 * 1000 });
+        let lastDbSig = "";
+        async function saveDb() {
+          try {
+            if (!fp.fs.existsSync(DB_PATH)) return;
+            const bytes = fp.fs.readFileSync(DB_PATH);
+            const sig = bytes.length + ":" + (bytes.length ? bytes[bytes.length - 1] : 0);
+            if (sig === lastDbSig) return;
+            lastDbSig = sig;
+            await persist.saveBytes("db", bytes);
+            log("💾 SQLite DB persisted (" + bytes.length + " bytes)", "dim");
+          } catch (e) { /* ignore */ }
+        }
+        persist.startHeartbeat({ onHide: () => saveDb(), minResaveMs: 0 });
+        const tbar = document.getElementById("ff-toolbar");
+        if (tbar) {
+          const rb = document.createElement("button");
+          rb.className = "ff-btn";
+          rb.textContent = "♻ Reset workspace";
+          rb.style.borderColor = "rgba(251,113,133,0.5)";
+          rb.onclick = async () => { await persist.reset(["db"]); log("workspace + DB wiped — reloading fresh…", "info"); location.reload(); };
+          tbar.appendChild(rb);
+        }
+
+        // Restore-or-install. The 5-min TTL gates the whole workspace; the SQLite DB
+        // rides its own side blob (restored after install) so rows survive even a
+        // node_modules reinstall.
+        const fresh = persist.isFresh();
+        let restored = false;
+        if (fresh) {
+          setStatus("restoring workspace (node_modules) + SQLite DB from a recent visit…");
+          try {
+            restored = await persist.restore(fp);
+            if (restored) {
+              for (const [p, c] of Object.entries(files)) fp.fs.writeFileSync(p, c); // freshest source
+              try { fp.fs.rmSync("/app/node_modules/.vite", { recursive: true, force: true }); } catch (e) { /* none */ }
+              log("✓ workspace restored from IndexedDB (skipped npm install)", "stdout");
+            }
+          } catch (e) { log("restore failed: " + (e && e.message) + " — fresh install", "stderr"); restored = false; }
+        } else {
+          log("no recent snapshot — fresh install (saved once both servers are up; wait for SAVED before reloading)", "dim");
+        }
+
+        if (!restored) {
+          setStatus("npm install vite + react + express + sql.js … (real install, can take a while)");
+          log("$ npm install vite @vitejs/plugin-react react react-dom express sql.js", "info");
+          // @vitejs/plugin-react gives React Fast Refresh (state-preserving HMR).
+          const inst = await fp.install(["vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19", "express", "sql.js"]);
+          if (inst.exitCode !== 0) throw new Error("install failed:\n" + inst.stderr);
+          log("install done ✓", "stdout");
+        } else {
+          log("↻ skipped npm install — using the restored workspace", "dim");
+        }
+
+        // Restore the SQLite DB from its side blob (within the TTL) BEFORE the API
+        // worker spawns, so it opens the existing data. Independent of node_modules.
+        if (fresh) {
+          try {
+            const dbBytes = await persist.loadBytes("db");
+            if (dbBytes) {
+              fp.fs.mkdirSync("/project", { recursive: true });
+              fp.fs.writeFileSync(DB_PATH, dbBytes);
+              lastDbSig = dbBytes.length + ":" + (dbBytes.length ? dbBytes[dbBytes.length - 1] : 0);
+              log("✓ restored SQLite DB (" + dbBytes.length + " bytes)", "stdout");
+            }
+          } catch (e) { /* ignore */ }
+        }
 
         // ws: true also wires the WebSocket bridge, Vite's HMR rides it.
         await bindRuntimeToServiceWorker(fp, { ws: true });
@@ -118,11 +193,22 @@
         const pUrl = previewUrl(5173, "/");
         ui.setAddr(pUrl);
         ui.previewEl.src = pUrl;
+
+        // Persist node_modules ONCE (so a refresh skips the install). The DB rides
+        // its own cheap side blob, polled for changes so submissions survive too.
+        if (!restored) {
+          log("💾 saving workspace snapshot (node_modules) — can take a few seconds; wait for SAVED before reloading…", "info");
+          persist.save(fp)
+            .then(() => log("💾 workspace SAVED — a refresh now restores it (no reinstall) ✓", "stdout"))
+            .catch((e) => log("⚠ snapshot save failed (workspace won't persist, likely IndexedDB quota): " + (e && (e.message || e)), "stderr"));
+        }
+        setInterval(saveDb, 2500); // capture SQLite submissions across refreshes
       } catch (e) {
         setStatus("ERROR: " + (e && e.message));
         log("ERROR: " + (e && e.message), "stderr");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

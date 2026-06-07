@@ -13,7 +13,7 @@
       import { runFramework } from "../lib/framework-harness.js";
       import { loadFiles } from "../lib/seed.js";
 
-      mountShell({
+      const ui = mountShell({
         title: "Svelte + Vite",
         eyebrow: "Foundry Node Engine · framework dev server",
         subtitle:
@@ -55,7 +55,7 @@
         "  button { border: 0; background: rgba(255,255,255,.12); color: #fff; border-radius: 6px; padding: 2px 9px; font: inherit; font-weight: 600; cursor: pointer; }\n" +
         "<\/style>\n";
 
-      runFramework({
+      ui.onRun(() => runFramework({
         install: [
           // vite-plugin-svelte v6 is the line that peers on Vite 7 (v5 caps at Vite 6).
           "vite@^7", "@sveltejs/vite-plugin-svelte@^6", "svelte@^5",
@@ -64,7 +64,7 @@
         entry: "/app/dev.js",
         port: 5173,
         hmr: { file: "/app/src/Live.svelte", content: liveSource },
-      });
+      }));
     </script>
   </body>
 </html>

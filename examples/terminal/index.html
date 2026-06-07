@@ -33,6 +33,8 @@
         layout: "custom",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       const panel = ui.contentEl;
       const head = document.createElement("div");
       head.className = "ff-panel-head";
@@ -110,6 +112,7 @@ console.log();
           "/app/server.js": EXPRESS_SERVER,
         },
       });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
 
       const session = fp.createTerminal({ prompt: "\x1b[36mflowfoundry\x1b[0m \x1b[90m$\x1b[0m " });
 
@@ -238,6 +241,7 @@ console.log();
           ui.setStatus("shell ready · Express worker unavailable (website ping still works)", "good");
         }
       })();
+      });
     </script>
   </body>
 </html>

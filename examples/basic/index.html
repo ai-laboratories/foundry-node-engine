@@ -17,6 +17,8 @@
         tags: ["VFS", "require()", "JSON import", "fs.writeFileSync", "stdout / stderr"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -43,6 +45,7 @@
             `,
           },
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         log("booted ✓", "info");
         ui.setStatus("running `node main.js` …");
 
@@ -64,6 +67,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

@@ -20,6 +20,8 @@
         note: "<b>What happens:</b> <code>fp.install([…])</code> resolves the dependency graph, fetches tarballs via the npm registry, unpacks them into the virtual FS under <code>node_modules/</code>, then your script can <code>require()</code> them immediately.",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       const log = ui.log;
 
       try {
@@ -34,6 +36,7 @@
         const fp = await FoundryNodeEngine.boot({
           files: { "/app/package.json": JSON.stringify({ name: "demo", version: "1.0.0", dependencies: {} }) },
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         fp.on("output", (t) => log(t.replace(/\n$/, ""), "dim"));
         log("booted ✓\n", "info");
 
@@ -92,6 +95,7 @@ console.log(out);
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

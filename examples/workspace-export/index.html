@@ -18,6 +18,8 @@
         tags: ["snapshot", "export .zip", "restore", "IndexedDB", "portable"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       // ── toolbar (buttons) above the console ────────────────────────────
@@ -67,6 +69,7 @@
             "/app/src/util.js": "export const add = (a, b) => a + b;\n",
           },
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         log("workspace seeded — /app:", "info");
         tree(fp);
         ui.setStatus("ready ✓ — try the actions above", "good");
@@ -119,6 +122,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

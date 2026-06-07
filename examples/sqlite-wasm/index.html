@@ -17,6 +17,8 @@
         tags: ["SQLite", "WASM", "sql.js", "npm install", "VFS persistence"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       // ── interactive panel (form + rows table) inserted above the console ─
@@ -240,6 +242,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

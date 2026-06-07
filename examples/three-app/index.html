@@ -24,6 +24,8 @@
         addr: "http://localhost:5173/ · WebGL preview",
         note: "Needs network access (for the npm install) and a Chromium-based browser for the WebGL preview.",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -38,6 +40,7 @@
         ui.setStatus("booting runtime…");
         log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
@@ -61,6 +64,7 @@
         log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

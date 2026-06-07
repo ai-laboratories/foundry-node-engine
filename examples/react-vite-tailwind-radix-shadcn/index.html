@@ -13,7 +13,7 @@
       import { runFramework } from "../lib/framework-harness.js";
       import { loadFiles } from "../lib/seed.js";
 
-      mountShell({
+      const ui = mountShell({
         title: "React + Vite + Tailwind + RadixUI + Shadcn",
         eyebrow: "Foundry Node Engine · framework dev server",
         subtitle:
@@ -68,7 +68,7 @@
         "  );\n" +
         "}\n";
 
-      runFramework({
+      ui.onRun(() => runFramework({
         install: [
           "vite@^7", "@vitejs/plugin-react@^4", "react@^19", "react-dom@^19",
           // Tailwind 3 is pure JS (no Oxide/lightningcss native binaries), so the
@@ -88,7 +88,7 @@
         entry: "/app/dev.js",
         port: 5173,
         hmr: { file: "/app/src/Live.jsx", content: liveSource },
-      });
+      }));
     </script>
   </body>
 </html>

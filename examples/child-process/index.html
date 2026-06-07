@@ -17,6 +17,8 @@
         tags: ["child_process", "spawn", "SharedArrayBuffer", "VFS bridge", "IPC"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -34,6 +36,7 @@
         const fp = await FoundryNodeEngine.boot({
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         log("booted ✓", "info");
 
         // ── write the child script into the shared VFS ───────────────────
@@ -74,6 +77,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

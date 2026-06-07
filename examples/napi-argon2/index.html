@@ -18,6 +18,8 @@
         tags: ["napi-rs", "wasm32-wasi", "emnapi", "argon2id", "native addon"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       const DEMO = `// the real published wasm32-wasi build of the @node-rs/argon2 crate
@@ -42,6 +44,7 @@ console.log('DONE');
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
           workerThreadFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
@@ -71,6 +74,7 @@ console.log('DONE');
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

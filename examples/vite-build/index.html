@@ -25,6 +25,8 @@
         addr: "http://localhost:4000/ · built preview",
         note: "<b>Production build in the browser.</b> The log below shows the real Vite build output. Once the build completes, the static bundle renders in the frame above.",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -49,6 +51,7 @@
           files,
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         fp.on("output", (t) => log(String(t).replace(/\n$/, ""), "stdout"));
         fp.on("error", (t) => log(String(t).replace(/\n$/, ""), "stderr"));
 
@@ -118,6 +121,7 @@ const { build } = require('vite');
         log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

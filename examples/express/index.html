@@ -25,6 +25,8 @@
         addr: "http://localhost:3000/ · in-tab preview",
         note: "Needs network access for <code>npm install express</code> and a Chromium-based browser.",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -38,6 +40,7 @@
         ui.setStatus("booting FoundryNodeEngine…");
         log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot({ swUrl: "/__sw__.js", files });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
 
         ui.setStatus("npm install express… (~50 packages)");
         log("$ npm install express", "info");
@@ -69,6 +72,7 @@
         log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

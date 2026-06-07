@@ -20,8 +20,11 @@ import {
   previewUrl,
   configureBrowserTransform,
   createInlineWorker,
+  IndexedDbSnapshotStore,
 } from "/dist/browser.js";
 import { makeBatchedLog } from "./log.js";
+import { createPersistence } from "./persist.js";
+import { awaitRun, registerStop } from "./shell.js";
 
 // esbuild-wasm is external to the bundle, so tell the transformer where its wasm
 // binary is served (same-origin, by serve.js). The `esbuild-wasm` JS module
@@ -86,6 +89,8 @@ export async function runFramework(cfg) {
     }
   };
 
+  await awaitRun(); // nothing installs/boots until the user presses ▶ Run
+
   try {
     if (!self.crossOriginIsolated) throw new Error("not cross-origin isolated, run via `node examples/serve.js`");
     if (!("serviceWorker" in navigator)) throw new Error("no service worker support");
@@ -98,7 +103,11 @@ export async function runFramework(cfg) {
       swUrl: "/__sw__.js",
       files: cfg.files,
       engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
+      // No-LRU IndexedDB store: a large node_modules snapshot shouldn't pay the
+      // default store's extra in-memory structuredClone (memory + reliability).
+      snapshotStore: new IndexedDbSnapshotStore(),
     });
+    registerStop(() => fp.dispose()); // ■ Stop kills the dev-server worker in place
 
     // Main-engine stdout/stderr (npm install etc.). MUST attach an 'error'
     // listener, the SDK maps stderr to 'error', which throws if unhandled.
@@ -196,18 +205,70 @@ export async function runFramework(cfg) {
       log(m.slice(0, 300), payload && payload.type === "error" ? "stderr" : "stdout");
     });
 
-    // Install on the main engine (writes node_modules into the shared VFS the
-    // spawned worker reads over the SAB bridge).
-    setStatus(`npm install ${cfg.install.join(" ")} … (real install, can take a while)`);
-    log(`$ npm install ${cfg.install.join(" ")}`, "info");
-    const inst = await fp.install(cfg.install);
-    if (inst.exitCode !== 0) {
-      log("✗ install failed:", "stderr");
-      log(String(inst.stderr).slice(0, 1500), "stderr");
-      setStatus("STATUS: install failed (see log), this framework's deps don't install yet");
-      return;
+    // ── temporary per-page persistence ──────────────────────────────────
+    // Snapshot the whole VFS (node_modules + Vite's .vite cache + source) so a
+    // refresh restores it instead of re-installing. Survives refreshes while you
+    // stay on the page; expires only after you're away > 5 min, or on Reset.
+    const persist = createPersistence({ key: location.pathname, ttlMs: 5 * 60 * 1000 });
+    // Heartbeat keeps the TTL clock alive; re-snapshot (throttled) when the page
+    // hides so in-page edits (HMR/source) are captured before you leave.
+    persist.startHeartbeat({ onHide: () => persist.save(fp) });
+    // Reset is wired early so it can also clear a snapshot that won't boot.
+    const tbar = document.getElementById("ff-toolbar");
+    if (tbar) {
+      const rb = document.createElement("button");
+      rb.className = "ff-btn";
+      rb.textContent = "♻ Reset workspace";
+      rb.style.borderColor = "rgba(251,113,133,0.5)";
+      rb.onclick = async () => { await persist.reset(); log("workspace wiped — reloading fresh…", "info"); location.reload(); };
+      tbar.appendChild(rb);
     }
-    log("✓ install complete", "stdout");
+
+    // Restore-or-install: a fresh snapshot for THIS page short-circuits the install.
+    let restored = false;
+    if (persist.isFresh()) {
+      setStatus("restoring your workspace from a recent visit…");
+      log("found a recent snapshot for this page — restoring it (skips npm install)…", "info");
+      try {
+        restored = await persist.restore(fp);
+        if (restored) {
+          // Re-seed the freshest example source on top of the restored node_modules,
+          // so edits to the example show up while the heavy install is reused.
+          for (const [p, c] of Object.entries(cfg.files)) fp.fs.writeFileSync(p, c);
+          // Drop Vite's dep-optimize cache so the fresh worker re-optimizes cleanly
+          // from the restored node_modules. A restored/partial `.vite` makes Vite
+          // serve stale optimized deps → "Outdated Optimize Dep" 504s → a BLANK
+          // preview iframe. Re-optimizing is fast (esbuild, seconds); skipping the
+          // npm install is the real win we keep.
+          try { fp.fs.rmSync("/app/node_modules/.vite", { recursive: true, force: true }); } catch (e) { /* none to drop */ }
+          log("✓ workspace restored from IndexedDB (npm install reused; Vite re-optimizes deps)", "stdout");
+        } else {
+          log("a snapshot was marked saved but its data wasn't in IndexedDB (evicted, or the save hadn't finished) — doing a fresh install", "stderr");
+        }
+      } catch (e) {
+        log("restore failed (" + (e && e.message) + ") — falling back to a fresh install", "stderr");
+        restored = false;
+      }
+    } else {
+      log("no restorable snapshot for this page yet — fresh install (it's saved once the dev server is up; wait for the 💾 SAVED line before reloading)", "dim");
+    }
+
+    // Install on the main engine (writes node_modules into the shared VFS the
+    // spawned worker reads over the SAB bridge) — skipped when we restored.
+    if (!restored) {
+      setStatus(`npm install ${cfg.install.join(" ")} … (real install, can take a while)`);
+      log(`$ npm install ${cfg.install.join(" ")}`, "info");
+      const inst = await fp.install(cfg.install);
+      if (inst.exitCode !== 0) {
+        log("✗ install failed:", "stderr");
+        log(String(inst.stderr).slice(0, 1500), "stderr");
+        setStatus("STATUS: install failed (see log), this framework's deps don't install yet");
+        return;
+      }
+      log("✓ install complete", "stdout");
+    } else {
+      log("↻ skipped npm install — using the restored workspace", "dim");
+    }
 
     // Wire BOTH transports on one MessagePort (HTTP proxy + WS/HMR bridge), bound
     // to the CONTROLLING service worker (rebinding a fresh port if it changes).
@@ -262,6 +323,35 @@ export async function runFramework(cfg) {
       document.getElementById("preview").src = pUrl;
       const addrEl = document.getElementById("ff-addr");
       if (addrEl) addrEl.textContent = pUrl;
+
+      // Persist the freshly-built workspace so a refresh (or a return within 5 min)
+      // restores it with no reinstall. On a restored boot the snapshot already
+      // exists; the page-hide hook keeps later edits captured.
+      if (!restored) {
+        // The snapshot now INCLUDES node_modules (so a refresh can skip the install),
+        // which makes it large → the IndexedDB write takes a few seconds. It's
+        // fire-and-forget so the preview stays responsive, but DON'T reload until the
+        // status/log says SAVED, or nothing will have been persisted yet.
+        log("💾 saving workspace snapshot (node_modules + cache) — can take a few seconds; wait for SAVED before reloading…", "info");
+        setStatus(`✅ WORKING on :${port} · 💾 saving workspace (don't reload yet)…`, "good");
+        const t0 = performance.now();
+        persist.save(fp)
+          .then(() => {
+            const secs = ((performance.now() - t0) / 1000).toFixed(1);
+            log(`💾 workspace snapshot SAVED in ${secs}s — a refresh now restores it (no reinstall) ✓`, "stdout");
+            setStatus(`✅ WORKING on :${port} · workspace SAVED — refresh skips the install`, "good");
+          })
+          .catch((e) => {
+            log("⚠ snapshot save FAILED — workspace won't persist (likely IndexedDB quota for a large node_modules): " + (e && (e.message || e)), "stderr");
+            setStatus(`✅ WORKING on :${port} · ⚠ snapshot not saved (won't persist)`, "good");
+          });
+      } else {
+        // A restored boot is fast: the SW rebind + Vite's first dep re-optimize may
+        // not have settled when the iframe first loads (→ blank). Nudge it once.
+        setTimeout(() => {
+          try { fp.reloadPreview(document.getElementById("preview")); log("↻ re-navigated the restored preview once it settled", "dim"); } catch (e) { /* ignore */ }
+        }, 2500);
+      }
 
       // HMR proof: a button that rewrites a source file IN THE VFS from the host.
       // The main-thread volume's change feed is forwarded to the worker (P14e), so

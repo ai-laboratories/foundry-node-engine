@@ -13,7 +13,7 @@
       import { runFramework } from "../lib/framework-harness.js";
       import { loadFiles } from "../lib/seed.js";
 
-      mountShell({
+      const ui = mountShell({
         title: "Vue 3 + Vite",
         eyebrow: "Foundry Node Engine · framework dev server",
         subtitle:
@@ -47,13 +47,13 @@
         "    <p>Heading changed with no reload. Counter surviving = HMR.</p>\n" +
         "  </div>\n" +
         "</template>\n";
-      runFramework({
+      ui.onRun(() => runFramework({
         install: ["vite@^7", "@vitejs/plugin-vue@^5", "vue@^3", "sql.js"],
         files,
         entry: "/app/dev.js",
         port: 5173,
         hmr: { file: "/app/src/App.vue", content: appSource },
-      });
+      }));
     </script>
   </body>
 </html>

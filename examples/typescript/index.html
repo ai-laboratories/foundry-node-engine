@@ -27,6 +27,8 @@
         addr: "http://localhost:3000/ · in-tab preview",
         note: "Requires Cross-Origin Isolation, run the example via <b>node examples/serve.js</b>.",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       try {
@@ -49,6 +51,7 @@
           files,
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
 
         ui.setStatus("binding service worker…");
         await bindRuntimeToServiceWorker(fp);
@@ -89,6 +92,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

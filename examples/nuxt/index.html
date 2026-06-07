@@ -13,7 +13,7 @@
       import { runFramework } from "../lib/framework-harness.js";
       import { loadFiles } from "../lib/seed.js";
 
-      mountShell({
+      const ui = mountShell({
         title: "Nuxt 4",
         eyebrow: "Foundry Node Engine · framework dev server",
         subtitle:
@@ -33,7 +33,7 @@
       });
       // Pin to Nuxt 4 (current; Nuxt 3 is EOL 2026-07-31). `nuxt` unpinned would
       // jump to Nuxt 5 / Nitro 3 the moment they ship and likely break the demo.
-      runFramework({ install: ["nuxt@^4", "sql.js"], files, entry: "/app/dev.js", port: 3000 });
+      ui.onRun(() => runFramework({ install: ["nuxt@^4", "sql.js"], files, entry: "/app/dev.js", port: 3000 }));
     </script>
   </body>
 </html>

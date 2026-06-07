@@ -17,6 +17,8 @@
         tags: ["streams", "process", "ReadableStream", "spawn", "real-time"],
         layout: "console",
       });
+
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
       const log = ui.log;
 
       const clock = () =>
@@ -37,6 +39,7 @@
         const fp = await FoundryNodeEngine.boot({
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         log("booted ✓", "info");
 
         // ── a process that emits output over TIME so streaming is visible ─
@@ -80,6 +83,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

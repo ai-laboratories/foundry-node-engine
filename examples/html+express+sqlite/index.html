@@ -28,6 +28,8 @@
         note: "Needs network access for <code>npm install</code> and a Chromium-based browser. The server runs in a Web Worker so the page stays responsive.",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       // Full per-line worker narration, batched per frame (lib/log.js).
       const log = makeBatchedLog(ui.logEl);
 
@@ -54,6 +56,7 @@
           files,
           engineWorkerFactory: () => createInlineWorker(engineWorkerSrc),
         });
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         // MUST attach an 'error' listener, the SDK maps stderr to 'error', which
         // throws if unhandled.
         fp.on("error", (t) => console.error("[engine]", String(t)));
@@ -115,6 +118,7 @@
         log("ERROR: " + (e && (e.stack || e.message)), "stderr");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

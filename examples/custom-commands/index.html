@@ -20,6 +20,8 @@
         note: "<b>How it works:</b> <code>shell.registerCommand(name, handler)</code> adds a command that receives <code>(argv)</code> and returns <code>{ stdout, stderr, exitCode }</code>. The shell treats it identically to a built-in.",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       const log = ui.log;
 
       try {
@@ -32,6 +34,7 @@
 
         log("booting FoundryNodeEngine…", "info");
         const fp = await FoundryNodeEngine.boot();
+      ui.onStop(() => { try { fp.dispose(); } catch (e) {} }); // ■ Stop tears down in place
         const shell = fp.getEngine().getShell();
         log("booted ✓, registering custom commands\n", "info");
 
@@ -102,6 +105,7 @@
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

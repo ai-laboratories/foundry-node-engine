@@ -20,6 +20,8 @@
         note: "<b>Architecture:</b> Each <code>FoundryNodeEngine.boot()</code> call spawns a separate Worker with its own memory-mapped VFS. Instances share no state and run fully concurrently.",
       });
 
+      ui.onRun(async () => { // body runs on ▶ Run — re-runnable (■ Stop tears it down, no reload)
+
       const log = ui.log;
 
       try {
@@ -105,6 +107,7 @@ console.log(JSON.stringify({ runtime: config.name, n, fib_n: fib(n) }));
         ui.setStatus("ERROR: " + (e && e.message), "bad");
         console.error(e);
       }
+      });
     </script>
   </body>
 </html>

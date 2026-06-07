@@ -17,7 +17,7 @@
 //               (these ids are what framework-harness.js expects, unchanged)
 //   "custom"  → an empty #ff-content panel        → ui.contentEl
 import { BRAND, BRAND_TEXT } from "./brand.js";
-import { makeBatchedLog } from "./log.js";
+import { makeBatchedLog, setLogsEnabled } from "./log.js";
 
 function el(tag, cls, html) {
   const n = document.createElement(tag);
@@ -25,6 +25,27 @@ function el(tag, cls, html) {
   if (html != null) n.innerHTML = html;
   return n;
 }
+
+// ── Run gate ────────────────────────────────────────────────────────────────
+// Examples don't auto-run: their body does `await ui.run()` (and the framework
+// harness `await awaitRun()`), which resolves when the user clicks ▶ Run. One
+// page = one mountShell = one gate.
+let _runResolve = null;
+let _runPromise = null;
+// The re-runnable main function registered via `ui.onRun(fn)`. The shell invokes
+// it on every ▶ Run (so ■ Stop → ▶ Run re-runs the example IN PLACE, no reload).
+let _runFn = null;
+/** Resolves when ▶ Run is clicked (or immediately if there's no shell). */
+export function awaitRun() {
+  return _runPromise || Promise.resolve();
+}
+
+// ── Stop handlers ─────────────────────────────────────────────────────────
+// Examples register a teardown (e.g. `() => fp.dispose()`, which kills the
+// spawned workers) so ■ Stop tears the runtime down IN PLACE — no page reload.
+// If nothing is registered, Stop falls back to a reload (the only teardown then).
+let _stopHandlers = [];
+export function registerStop(cb) { if (typeof cb === "function") _stopHandlers.push(cb); }
 
 export function mountShell(opts = {}) {
   const {
@@ -101,9 +122,121 @@ export function mountShell(opts = {}) {
   if (note) app.appendChild(el("div", "ff-note", note));
 
   // ── status pill (txt span carries id="status" for legacy callers) ───
-  const statusWrap = el("div", "ff-status", `<span class="dot"></span><span class="txt" id="status">starting…</span>`);
+  const statusWrap = el("div", "ff-status", `<span class="dot"></span><span class="txt" id="status">idle — press ▶ Run to start</span>`);
   app.appendChild(statusWrap);
   const statusEl = statusWrap.querySelector("#status");
+
+  // ── controls: ▶ Run (every example) + Console-logs toggle (preview) ──
+  // The example body awaits `ui.run()` (framework harness: `awaitRun()`), so
+  // nothing runs until Run is pressed. The runtime console starts OFF.
+  const controls = el("div", "ff-toolbar");
+  controls.id = "ff-controls";
+  controls.style.marginTop = "10px";
+  const runBtn = el("button", "ff-btn primary");
+  runBtn.type = "button";
+  runBtn.textContent = "▶ Run";
+  controls.appendChild(runBtn);
+  // Load timer: counts from ▶ Run until the example reports "loaded" — i.e. the
+  // status pill first turns green (or red on failure). Ticks live in between, so
+  // you can see how fast it boots. Hooks the existing good/bad status signal, so
+  // it works for every example with no per-example wiring.
+  const timer = el("span", "ff-timer");
+  controls.appendChild(timer);
+  const now = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
+  const fmt = (ms) => (ms < 1000 ? Math.round(ms) + "ms" : (ms / 1000).toFixed(1) + "s");
+  _runPromise = new Promise((res) => { _runResolve = res; });
+  let running = false, curTick = null, curObs = null;
+
+  const toIdle = (statusText) => {
+    running = false;
+    runBtn.disabled = false;
+    runBtn.textContent = "▶ Run";
+    runBtn.title = "";
+    runBtn.classList.remove("ff-stop");
+    runBtn.classList.add("primary");
+    timer.textContent = "";
+    timer.classList.remove("is-good", "is-bad");
+    if (previewEl) { try { previewEl.src = "about:blank"; } catch (e) { /* ignore */ } }
+    statusEl.textContent = statusText;
+    statusWrap.classList.remove("is-good", "is-bad");
+  };
+
+  const start = () => {
+    running = true;
+    runBtn.textContent = "■ Stop";
+    runBtn.title = "Stop the runtime";
+    runBtn.classList.remove("primary");
+    runBtn.classList.add("ff-stop");
+    // Fresh slate for a (re)run — clear panels + stop handlers so re-running doesn't
+    // stack duplicate DOM/buttons/listeners. (The panels start empty, so this is a
+    // no-op on the first run.)
+    _stopHandlers = [];
+    if (toolbarEl) toolbarEl.replaceChildren();
+    if (logEl) logEl.replaceChildren();
+    if (outEl) outEl.replaceChildren();
+    if (contentEl) contentEl.replaceChildren();
+    if (previewEl) { try { previewEl.src = "about:blank"; } catch (e) { /* ignore */ } }
+    statusEl.textContent = "running…";
+    statusWrap.classList.remove("is-good", "is-bad");
+    // Load timer: ▶ Run → first green status (loaded) / red (failed).
+    const t0 = now();
+    let stopped = false;
+    timer.textContent = "⏱ 0.0s";
+    timer.classList.remove("is-good", "is-bad");
+    curTick = setInterval(() => { if (!stopped) timer.textContent = "⏱ " + fmt(now() - t0); }, 100);
+    const stopTimer = (ok) => {
+      if (stopped) return;
+      stopped = true;
+      if (curTick) { clearInterval(curTick); curTick = null; }
+      timer.textContent = (ok ? "⏱ loaded in " : "⏱ ") + fmt(now() - t0) + (ok ? "" : " (failed)");
+      timer.classList.add(ok ? "is-good" : "is-bad");
+    };
+    curObs = new MutationObserver(() => {
+      if (statusWrap.classList.contains("is-bad")) { stopTimer(false); curObs.disconnect(); }
+      else if (statusWrap.classList.contains("is-good")) { stopTimer(true); curObs.disconnect(); }
+    });
+    curObs.observe(statusWrap, { attributes: true, attributeFilter: ["class"] });
+    // Resolve the one-shot `await ui.run()` gate (idempotent), and/or invoke the
+    // re-runnable function registered via `ui.onRun(fn)`.
+    if (_runResolve) _runResolve();
+    if (_runFn) {
+      Promise.resolve().then(_runFn).catch((e) => {
+        try { statusEl.textContent = "ERROR: " + ((e && e.message) || e); statusWrap.classList.add("is-bad"); } catch (x) { /* ignore */ }
+      });
+    }
+  };
+
+  runBtn.onclick = () => {
+    if (running) {
+      // ■ Stop — tear the runtime down IN PLACE (no reload).
+      if (curTick) { clearInterval(curTick); curTick = null; }
+      if (curObs) { try { curObs.disconnect(); } catch (e) { /* ignore */ } curObs = null; }
+      if (_stopHandlers.length) {
+        runBtn.disabled = true;
+        runBtn.textContent = "■ Stopping…";
+        Promise.allSettled(_stopHandlers.map((h) => Promise.resolve().then(h)))
+          .then(() => toIdle("stopped — press ▶ Run to start again"));
+      } else {
+        toIdle("stopped — press ▶ Run to start again");
+      }
+      return;
+    }
+    start(); // first run AND every restart — re-runs in place, never reloads
+  };
+  if (layout === "preview") {
+    const logsBtn = el("button", "ff-btn");
+    logsBtn.type = "button";
+    logsBtn.textContent = "Console logs: Off";
+    let on = false;
+    logsBtn.onclick = () => {
+      on = !on;
+      setLogsEnabled(on);
+      logsBtn.textContent = "Console logs: " + (on ? "On" : "Off");
+      logsBtn.classList.toggle("primary", on);
+    };
+    controls.appendChild(logsBtn);
+  }
+  app.appendChild(controls);
 
   // ── content ─────────────────────────────────────────────────────────
   let outEl = null, logEl = null, previewEl = null, addrEl = null, contentEl = null, toolbarEl = null, toggleFullscreen = null;
@@ -169,9 +302,10 @@ export function mountShell(opts = {}) {
 
     const panel = el("div", "ff-panel");
     panel.style.marginTop = "14px";
-    panel.appendChild(el("div", "ff-panel-head", `<span class="lbl">runtime console</span>`));
+    panel.appendChild(el("div", "ff-panel-head", `<span class="lbl">runtime console</span><span class="dim" style="font-size:10.5px;">disabled — enable with the <b>Console logs</b> button</span>`));
     logEl = el("div");
     logEl.id = "log";
+    logEl.dataset.gated = "1"; // dropped by makeBatchedLog while logs are disabled
     panel.appendChild(logEl);
     app.appendChild(panel);
   } else {
@@ -203,5 +337,15 @@ export function mountShell(opts = {}) {
   };
   const setAddr = (url) => { if (addrEl) addrEl.textContent = url; };
 
-  return { app, log, setStatus, setAddr, statusEl, logEl, outEl, previewEl, contentEl, toolbarEl, toggleFullscreen };
+  // `ui.run()` resolves when ▶ Run is clicked — examples `await` it before working.
+  // `ui.onStop(cb)` registers a teardown (e.g. `() => fp.dispose()`) so ■ Stop tears
+  // the runtime down in place instead of reloading.
+  return {
+    app, log, setStatus, setAddr, statusEl, logEl, outEl, previewEl, contentEl, toolbarEl, toggleFullscreen,
+    run: awaitRun,
+    onStop: registerStop,
+    // `ui.onRun(async () => { …body… })` — the re-runnable way: the body runs on each
+    // ▶ Run and is torn down (via onStop handlers) on ■ Stop, with no page reload.
+    onRun: (fn) => { _runFn = fn; },
+  };
 }
