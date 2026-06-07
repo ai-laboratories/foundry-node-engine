@@ -46,7 +46,7 @@
     "typecheck": "tsc --noEmit",
     "prepare": "tsup",
     "prepublishOnly": "tsup",
-    "build:wasm": "asc asm/rv64.ts --config asm/asconfig.json --target release && cp src/os/machines/rv64/rv64-core.wasm examples/os-terminal/rv64-core.wasm"
+    "build:wasm": "asc asm/rv64.ts --config asm/asconfig.json --target release --enable threads && cp src/os/machines/rv64/rv64-core.wasm examples/os-terminal/rv64-core.wasm"
   },
   "dependencies": {
     "@noble/ciphers": "^2.2.0",

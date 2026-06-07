@@ -163,6 +163,68 @@ const NET_RX_BUF: usize = 0x82000; // scratch: incoming RX frame (JS writes, the
 const P9_REQ_BUF: usize = 0x84000; // scratch: incoming 9P T-message (JS reads)
 const P9_RESP_BUF: usize = 0x88000; // scratch: outgoing 9P R-message (JS writes)
 const STATE_BUF: usize = 0x90000; // scratch: serialized CPU/device state (M4 snapshot)
+// --- M5a.2: shared device/interrupt control block --------------------------
+// Persistent device + interrupt-controller state lives at a FIXED address in (shared)
+// linear memory — NOT in per-instance AS globals — so every hart sees ONE set of
+// devices (SMP). Zero-initialised with the memory (matching the old `= 0` globals);
+// single-hart uses plain load/store, M5c adds the MMIO lock. Per-hart CPU state
+// (X/F/pc/CSRs, the LR reservation, the per-hart timer/SW-interrupt bits) STAYS in
+// globals. The struct is extended device-by-device (M5a.2 chunks: CLINT+UART → PLIC → virtio).
+// NOTE: `mtime` (the CLINT clock) stays a per-hart global — it's touched every
+// instruction (run-loop increment + timer compare), so a per-instruction memory
+// load+store costs ~50% throughput. Its SMP-coherent shared advancement is an M5c
+// concern (plan §2.3: "one shared clock advanced by the run loops" + per-hart mtimecmp).
+const CTRL: usize = 0xa0000;
+@unmanaged class Dev {
+  uIer: i32; uLcr: i32; uMcr: i32; uScr: i32; uDll: i32; uDlm: i32; uThrInt: i32; // UART 16550 regs
+  rxHead: i32; rxTail: i32; // UART rx ring head/tail
+  vnStatus: u32; vnDevFeatSel: u32; vnDrvFeatSel: u32; vnQueueSel: u32; vnInt: u32; // virtio-net regs
+  vbStatus: u32; vbDevFeatSel: u32; vbQueueSel: u32; vbInt: u32; vbNum: u32; vbReady: u32; vbLastAvail: u32; // virtio-blk regs
+  vp9Status: u32; vp9DevFeatSel: u32; vp9Num: u32; vp9Ready: u32; vp9LastAvail: u32; vp9Int: u32; vp9Present: u32; // virtio-9p regs
+  vbDesc: u64; vbDriver: u64; vbDevice: u64; vbCapacity: u64; // blk queue addrs + disk sectors
+  vp9Desc: u64; vp9Driver: u64; vp9Device: u64; // 9p queue addrs (u64s last → 8-aligned)
+}
+const D = changetype<Dev>(CTRL);
+const O_RXBUF: usize = CTRL + 0x100; // UART rx ring storage, u8[1024] (clear of the Dev struct ≈168B)
+@inline function rxbuf(i: i32): u32 { return load<u8>(O_RXBUF + <usize>i); }
+@inline function setRxbuf(i: i32, v: u32): void { store<u8>(O_RXBUF + <usize>i, <u8>v); }
+// PLIC arrays (shared; M5c adds per-hart contexts):
+const O_PLICPRIO: usize = CTRL + 0x500; // u32[128] source priorities
+const O_PLICPEND: usize = CTRL + 0x700; // u32[4] pending bitmap
+const O_PLICEN: usize = CTRL + 0x720; // u32[8] enable  [ctx*4+word]
+const O_PLICTHR: usize = CTRL + 0x760; // u32[2] per-context threshold
+const O_PLICCLM: usize = CTRL + 0x780; // u32[8] claimed [ctx*4+word]
+@inline function plicPrio(i: i32): u32 { return load<u32>(O_PLICPRIO + (<usize>i << 2)); }
+@inline function setPlicPrio(i: i32, v: u32): void { store<u32>(O_PLICPRIO + (<usize>i << 2), v); }
+@inline function plicPend(i: i32): u32 { return load<u32>(O_PLICPEND + (<usize>i << 2)); }
+@inline function setPlicPend(i: i32, v: u32): void { store<u32>(O_PLICPEND + (<usize>i << 2), v); }
+@inline function plicEnable(i: i32): u32 { return load<u32>(O_PLICEN + (<usize>i << 2)); }
+@inline function setPlicEnable(i: i32, v: u32): void { store<u32>(O_PLICEN + (<usize>i << 2), v); }
+@inline function plicThresh(i: i32): u32 { return load<u32>(O_PLICTHR + (<usize>i << 2)); }
+@inline function setPlicThresh(i: i32, v: u32): void { store<u32>(O_PLICTHR + (<usize>i << 2), v); }
+@inline function plicClaimed(i: i32): u32 { return load<u32>(O_PLICCLM + (<usize>i << 2)); }
+@inline function setPlicClaimed(i: i32, v: u32): void { store<u32>(O_PLICCLM + (<usize>i << 2), v); }
+// virtio-net per-queue arrays [2] + the 6-byte MAC (shared device config):
+const O_VNNUM: usize = CTRL + 0x800;    // u32[2]
+const O_VNREADY: usize = CTRL + 0x810;  // u32[2]
+const O_VNLAST: usize = CTRL + 0x820;   // u32[2] lastAvail
+const O_VNDESC: usize = CTRL + 0x830;   // u64[2] desc table addr
+const O_VNDRV: usize = CTRL + 0x850;    // u64[2] avail ring addr
+const O_VNDEV: usize = CTRL + 0x870;    // u64[2] used ring addr
+const O_MAC: usize = CTRL + 0x890;      // u32[6]
+@inline function vnNum(q: i32): u32 { return load<u32>(O_VNNUM + (<usize>q << 2)); }
+@inline function setVnNum(q: i32, v: u32): void { store<u32>(O_VNNUM + (<usize>q << 2), v); }
+@inline function vnReady(q: i32): u32 { return load<u32>(O_VNREADY + (<usize>q << 2)); }
+@inline function setVnReady(q: i32, v: u32): void { store<u32>(O_VNREADY + (<usize>q << 2), v); }
+@inline function vnLastAvail(q: i32): u32 { return load<u32>(O_VNLAST + (<usize>q << 2)); }
+@inline function setVnLastAvail(q: i32, v: u32): void { store<u32>(O_VNLAST + (<usize>q << 2), v); }
+@inline function vnDesc(q: i32): u64 { return load<u64>(O_VNDESC + (<usize>q << 3)); }
+@inline function setVnDesc(q: i32, v: u64): void { store<u64>(O_VNDESC + (<usize>q << 3), v); }
+@inline function vnDriver(q: i32): u64 { return load<u64>(O_VNDRV + (<usize>q << 3)); }
+@inline function setVnDriver(q: i32, v: u64): void { store<u64>(O_VNDRV + (<usize>q << 3), v); }
+@inline function vnDevice(q: i32): u64 { return load<u64>(O_VNDEV + (<usize>q << 3)); }
+@inline function setVnDevice(q: i32, v: u64): void { store<u64>(O_VNDEV + (<usize>q << 3), v); }
+@inline function macByte(i: i32): u32 { return load<u32>(O_MAC + (<usize>i << 2)); }
 const VIRTIO_NET_IRQ = 1;
 const VIRTIO_BLK_IRQ = 2;
 const VIRTIO_9P_IRQ = 3;
@@ -234,85 +296,77 @@ function fetch16(vaddr: u64): u32 {
 // ===================================================================
 // UART (NS16550) — in-module; TX → consoleOut import, RX fed by pushRx export
 // ===================================================================
-let uIer: i32 = 0, uLcr: i32 = 0, uMcr: i32 = 0, uScr: i32 = 0, uDll: i32 = 0, uDlm: i32 = 0;
-let uThrInt: bool = false;
-let rxBuf = new StaticArray<u8>(1024); let rxHead: i32 = 0, rxTail: i32 = 0;
-@inline function rxEmpty(): bool { return rxHead == rxTail; }
-function rxPush(b: i32): void { let n = (rxTail + 1) & 1023; if (n != rxHead) { rxBuf[rxTail] = <u8>b; rxTail = n; } }
-function rxPop(): i32 { if (rxEmpty()) return 0; let b = rxBuf[rxHead]; rxHead = (rxHead + 1) & 1023; return b; }
+@inline function rxEmpty(): bool { return D.rxHead == D.rxTail; }
+function rxPush(b: i32): void { let n = (D.rxTail + 1) & 1023; if (n != D.rxHead) { setRxbuf(D.rxTail, <u32>b); D.rxTail = n; } }
+function rxPop(): i32 { if (rxEmpty()) return 0; let b = <i32>rxbuf(D.rxHead); D.rxHead = (D.rxHead + 1) & 1023; return b; }
 function uartIrq(): bool {
-  let rxInt = (uIer & 1) != 0 && !rxEmpty();
-  let txInt = (uIer & 2) != 0 && uThrInt;
+  let rxInt = (D.uIer & 1) != 0 && !rxEmpty();
+  let txInt = (D.uIer & 2) != 0 && D.uThrInt != 0;
   return rxInt || txInt;
 }
 function uartRead(off: u64): u64 {
-  let dlab = (uLcr & 0x80) != 0;
-  if (off == 0) { if (dlab) return uDll; return rxEmpty() ? 0 : <u64>rxPop(); }
-  if (off == 1) return dlab ? uDlm : uIer;
-  if (off == 2) { let iir = 0x01; if ((uIer & 1) != 0 && !rxEmpty()) iir = 0x04; else if (uThrInt) { iir = 0x02; uThrInt = false; } return iir | 0xc0; }
-  if (off == 3) return uLcr;
-  if (off == 4) return uMcr;
+  let dlab = (D.uLcr & 0x80) != 0;
+  if (off == 0) { if (dlab) return D.uDll; return rxEmpty() ? 0 : <u64>rxPop(); }
+  if (off == 1) return dlab ? D.uDlm : D.uIer;
+  if (off == 2) { let iir = 0x01; if ((D.uIer & 1) != 0 && !rxEmpty()) iir = 0x04; else if (D.uThrInt != 0) { iir = 0x02; D.uThrInt = 0; } return iir | 0xc0; }
+  if (off == 3) return D.uLcr;
+  if (off == 4) return D.uMcr;
   if (off == 5) return (rxEmpty() ? 0 : 0x01) | 0x20 | 0x40; // DR | THRE | TEMT
-  if (off == 7) return uScr;
+  if (off == 7) return D.uScr;
   return 0;
 }
 function uartWrite(off: u64, val: u64): void {
-  let v = <i32>(val & 0xff); let dlab = (uLcr & 0x80) != 0;
-  if (off == 0) { if (dlab) uDll = v; else { consoleOut(v); if ((uIer & 2) != 0) uThrInt = true; } }
-  else if (off == 1) { if (dlab) uDlm = v; else uIer = v; }
-  else if (off == 3) uLcr = v;
-  else if (off == 4) uMcr = v;
-  else if (off == 7) uScr = v;
+  let v = <i32>(val & 0xff); let dlab = (D.uLcr & 0x80) != 0;
+  if (off == 0) { if (dlab) D.uDll = v; else { consoleOut(v); if ((D.uIer & 2) != 0) D.uThrInt = 1; } }
+  else if (off == 1) { if (dlab) D.uDlm = v; else D.uIer = v; }
+  else if (off == 3) D.uLcr = v;
+  else if (off == 4) D.uMcr = v;
+  else if (off == 7) D.uScr = v;
 }
 
 // ===================================================================
 // PLIC — 2 contexts (M=0, S=1)
 // ===================================================================
-let plicPrio = new StaticArray<u32>(128);
-let plicPend = new StaticArray<u32>(4);
-let plicEnable = new StaticArray<u32>(8);   // [ctx*4 + word]
-let plicThresh = new StaticArray<u32>(2);
-let plicClaimed = new StaticArray<u32>(8);
-function plicSetPending(src: i32, on: bool): void { let w = src >> 5, b = src & 31; if (on) plicPend[w] |= (1 << b); else plicPend[w] &= ~(1 << b); }
+function plicSetPending(src: i32, on: bool): void { let w = src >> 5, b = src & 31; if (on) setPlicPend(w, plicPend(w) | (1 << b)); else setPlicPend(w, plicPend(w) & ~(1 << b)); }
 function plicBest(ctx: i32): i32 {
-  if ((plicPend[0] | plicPend[1] | plicPend[2] | plicPend[3]) == 0) return 0; // fast path: nothing pending
-  let best = 0; let bestPrio = <i32>plicThresh[ctx];
+  if ((plicPend(0) | plicPend(1) | plicPend(2) | plicPend(3)) == 0) return 0; // fast path: nothing pending
+  let best = 0; let bestPrio = <i32>plicThresh(ctx);
   for (let src = 1; src < 128; src++) {
     let w = src >> 5, b = src & 31;
-    if ((plicPend[w] & (1 << b)) == 0) continue;
-    if ((plicEnable[ctx * 4 + w] & (1 << b)) == 0) continue;
-    if ((plicClaimed[ctx * 4 + w] & (1 << b)) != 0) continue;
-    let p = <i32>plicPrio[src];
+    if ((plicPend(w) & (1 << b)) == 0) continue;
+    if ((plicEnable(ctx * 4 + w) & (1 << b)) == 0) continue;
+    if ((plicClaimed(ctx * 4 + w) & (1 << b)) != 0) continue;
+    let p = <i32>plicPrio(src);
     if (p > bestPrio) { bestPrio = p; best = src; }
   }
   return best;
 }
 function plicPendingCtx(ctx: i32): bool { return plicBest(ctx) != 0; }
 function plicRead(off: u64): u64 {
-  if (off < 0x1000) return plicPrio[<i32>(off / 4)];
-  if (off >= 0x1000 && off < 0x2000) return plicPend[<i32>((off - 0x1000) / 4)];
+  if (off < 0x1000) return plicPrio(<i32>(off / 4));
+  if (off >= 0x1000 && off < 0x2000) return plicPend(<i32>((off - 0x1000) / 4));
   if (off >= 0x2000 && off < 0x200000) {
     let ctx = <i32>((off - 0x2000) / 0x80); let word = <i32>(((off - 0x2000) % 0x80) / 4);
-    return ctx < 2 ? plicEnable[ctx * 4 + word] : 0;
+    return ctx < 2 ? plicEnable(ctx * 4 + word) : 0;
   }
   let ctx = <i32>((off - 0x200000) / 0x1000); let within = (off - 0x200000) % 0x1000;
   if (ctx >= 2) return 0;
-  if (within == 0) return plicThresh[ctx];
-  if (within == 4) { let src = plicBest(ctx); if (src != 0) { plicSetPending(src, false); plicClaimed[ctx * 4 + (src >> 5)] |= (1 << (src & 31)); } return src; }
+  if (within == 0) return plicThresh(ctx);
+  if (within == 4) { let src = plicBest(ctx); if (src != 0) { plicSetPending(src, false); setPlicClaimed(ctx * 4 + (src >> 5), plicClaimed(ctx * 4 + (src >> 5)) | (1 << (src & 31))); } return src; }
   return 0;
 }
 function plicWrite(off: u64, val: u64): void {
   let v = <u32>(val & 0xffffffff);
-  if (off < 0x1000) { let src = <i32>(off / 4); if (src != 0) plicPrio[src] = v; return; }
+  if (off < 0x1000) { let src = <i32>(off / 4); if (src != 0) setPlicPrio(src, v); return; }
   if (off >= 0x2000 && off < 0x200000) {
     let ctx = <i32>((off - 0x2000) / 0x80); let word = <i32>(((off - 0x2000) % 0x80) / 4);
-    if (ctx < 2) plicEnable[ctx * 4 + word] = v; return;
+    if (ctx < 2) setPlicEnable(ctx * 4 + word, v); return;
   }
   if (off >= 0x200000) {
     let ctx = <i32>((off - 0x200000) / 0x1000); let within = (off - 0x200000) % 0x1000;
     if (ctx >= 2) return;
-    if (within == 0) plicThresh[ctx] = v;
-    else if (within == 4) plicClaimed[ctx * 4 + (<i32>v >> 5)] &= ~(1 << (<i32>v & 31));
+    if (within == 0) setPlicThresh(ctx, v);
+    else if (within == 4) { let idx = ctx * 4 + (<i32>v >> 5); setPlicClaimed(idx, plicClaimed(idx) & ~(1 << (<i32>v & 31))); }
   }
 }
 
@@ -331,18 +385,12 @@ function testWrite(val: u64): void { let code = <i32>(val & 0xffff); if (code ==
 // (`netOut`); RX frames arrive via the `rxFrame` export. Split virtqueues:
 // queue 0 = receive, queue 1 = transmit. Authored from the public virtio 1.x spec.
 // ===================================================================
-let vnStatus: u32 = 0, vnDevFeatSel: u32 = 0, vnDrvFeatSel: u32 = 0, vnQueueSel: u32 = 0, vnInt: u32 = 0;
-let vnNum = new StaticArray<u32>(2);
-let vnReady = new StaticArray<u32>(2);
-let vnDesc = new StaticArray<u64>(2);
-let vnDriver = new StaticArray<u64>(2); // avail ring
-let vnDevice = new StaticArray<u64>(2); // used ring
-let vnLastAvail = new StaticArray<u32>(2);
-// MAC 52:54:00:12:34:56 (QEMU-style locally-administered); settable per-VM so
-// several guests on a shared switch get distinct addresses (L2 needs unique MACs).
-const MAC = StaticArray.fromArray<u32>([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+// virtio-net persistent state lives in the shared control block (Dev.vn* scalars +
+// O_VN* queue arrays + O_MAC). MAC default 52:54:00:12:34:56 is written by init();
+// `setNetMac` gives each VM on a shared router a distinct address (L2 keys on it).
 export function setNetMac(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32): void {
-  MAC[0] = a; MAC[1] = b; MAC[2] = c; MAC[3] = d; MAC[4] = e; MAC[5] = f;
+  store<u32>(O_MAC, a); store<u32>(O_MAC + 4, b); store<u32>(O_MAC + 8, c);
+  store<u32>(O_MAC + 12, d); store<u32>(O_MAC + 16, e); store<u32>(O_MAC + 20, f);
 }
 
 @inline function g16(pa: u64): u32 { return inDram(pa) ? <u32>load<u16>(ramOff(pa)) : 0; }
@@ -350,38 +398,38 @@ export function setNetMac(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32): void 
 @inline function s32(pa: u64, v: u32): void { if (inDram(pa)) store<u32>(ramOff(pa), v); }
 
 function vnRead(off: u64, size: i32): u64 {
-  if (off >= 0x100) { let i = <i32>(off - 0x100); return i < 6 ? MAC[i] : 0; } // config: mac[6]
+  if (off >= 0x100) { let i = <i32>(off - 0x100); return i < 6 ? macByte(i) : 0; } // config: mac[6]
   switch (<i32>off) {
     case 0x000: return 0x74726976; // MagicValue "virt"
     case 0x004: return 2;          // Version (virtio-mmio v2)
     case 0x008: return 1;          // DeviceID = network
     case 0x00c: return 0x554d4551; // VendorID "QEMU"
-    case 0x010: return vnDevFeatSel == 0 ? (1 << 5) : 1; // [0]=NET_F_MAC(b5), [1]=VERSION_1(b32)
+    case 0x010: return D.vnDevFeatSel == 0 ? (1 << 5) : 1; // [0]=NET_F_MAC(b5), [1]=VERSION_1(b32)
     case 0x034: return 256;        // QueueNumMax
-    case 0x044: return vnReady[vnQueueSel];
-    case 0x060: return vnInt;       // InterruptStatus
-    case 0x070: return vnStatus;
+    case 0x044: return vnReady(<i32>D.vnQueueSel);
+    case 0x060: return D.vnInt;       // InterruptStatus
+    case 0x070: return D.vnStatus;
     default: return 0;
   }
 }
 function vnWrite(off: u64, v: u64): void {
-  let val = <u32>(v & 0xffffffff);
+  let val = <u32>(v & 0xffffffff); let q = <i32>D.vnQueueSel;
   switch (<i32>off) {
-    case 0x014: vnDevFeatSel = val; return;
+    case 0x014: D.vnDevFeatSel = val; return;
     case 0x020: return; // DriverFeatures (accepted as-is)
-    case 0x024: vnDrvFeatSel = val; return;
-    case 0x030: vnQueueSel = val & 1; return;
-    case 0x038: vnNum[vnQueueSel] = val; return;
-    case 0x044: vnReady[vnQueueSel] = val; return;
+    case 0x024: D.vnDrvFeatSel = val; return;
+    case 0x030: D.vnQueueSel = val & 1; return;
+    case 0x038: setVnNum(q, val); return;
+    case 0x044: setVnReady(q, val); return;
     case 0x050: if (val == 1) vnProcessTx(); return; // QueueNotify(TX)
-    case 0x064: vnInt &= ~val; return;               // InterruptACK
-    case 0x070: vnStatus = val; return;
-    case 0x080: vnDesc[vnQueueSel] = (vnDesc[vnQueueSel] & 0xffffffff00000000) | val; return;
-    case 0x084: vnDesc[vnQueueSel] = (vnDesc[vnQueueSel] & 0xffffffff) | (<u64>val << 32); return;
-    case 0x090: vnDriver[vnQueueSel] = (vnDriver[vnQueueSel] & 0xffffffff00000000) | val; return;
-    case 0x094: vnDriver[vnQueueSel] = (vnDriver[vnQueueSel] & 0xffffffff) | (<u64>val << 32); return;
-    case 0x0a0: vnDevice[vnQueueSel] = (vnDevice[vnQueueSel] & 0xffffffff00000000) | val; return;
-    case 0x0a4: vnDevice[vnQueueSel] = (vnDevice[vnQueueSel] & 0xffffffff) | (<u64>val << 32); return;
+    case 0x064: D.vnInt &= ~val; return;               // InterruptACK
+    case 0x070: D.vnStatus = val; return;
+    case 0x080: setVnDesc(q, (vnDesc(q) & 0xffffffff00000000) | val); return;
+    case 0x084: setVnDesc(q, (vnDesc(q) & 0xffffffff) | (<u64>val << 32)); return;
+    case 0x090: setVnDriver(q, (vnDriver(q) & 0xffffffff00000000) | val); return;
+    case 0x094: setVnDriver(q, (vnDriver(q) & 0xffffffff) | (<u64>val << 32)); return;
+    case 0x0a0: setVnDevice(q, (vnDevice(q) & 0xffffffff00000000) | val); return;
+    case 0x0a4: setVnDevice(q, (vnDevice(q) & 0xffffffff) | (<u64>val << 32)); return;
     default: return;
   }
 }
@@ -390,12 +438,12 @@ function vnWrite(off: u64, v: u64): void {
 // header) into NET_TX_BUF and hand the frame to the JS NAT.
 function vnProcessTx(): void {
   let q = 1;
-  if (vnReady[q] == 0) return;
-  let num = vnNum[q]; if (num == 0) return;
-  let desc = vnDesc[q], avail = vnDriver[q], used = vnDevice[q];
+  if (vnReady(q) == 0) return;
+  let num = vnNum(q); if (num == 0) return;
+  let desc = vnDesc(q), avail = vnDriver(q), used = vnDevice(q);
   let availIdx = g16(avail + 2);
-  while ((vnLastAvail[q] & 0xffff) != availIdx) {
-    let head = g16(avail + 4 + <u64>((vnLastAvail[q] % num) * 2));
+  while ((vnLastAvail(q) & 0xffff) != availIdx) {
+    let head = g16(avail + 4 + <u64>((vnLastAvail(q) % num) * 2));
     let total: u32 = 0, d = head;
     for (let guard = 0; guard < 64; guard++) {
       let dAddr = desc + <u64>(d * 16);
@@ -410,8 +458,8 @@ function vnProcessTx(): void {
     s32(used + 4 + <u64>((uIdx % num) * 8), head);
     s32(used + 8 + <u64>((uIdx % num) * 8), total);
     s16(used + 2, (uIdx + 1) & 0xffff);
-    vnLastAvail[q] = (vnLastAvail[q] + 1) & 0xffff;
-    vnInt |= 1;
+    setVnLastAvail(q, (vnLastAvail(q) + 1) & 0xffff);
+    D.vnInt |= 1;
     if (total > <u32>VNET_HDR) {
       let flen = total - VNET_HDR;
       for (let i: u32 = 0; i < flen; i++) store<u8>(NET_TX_BUF + i, load<u8>(NET_TX_BUF + VNET_HDR + i));
@@ -420,17 +468,17 @@ function vnProcessTx(): void {
   }
 }
 
-function vnIrqPending(): bool { return vnInt != 0; }
+function vnIrqPending(): bool { return D.vnInt != 0; }
 
 // Deliver an RX frame (JS already wrote `len` bytes at NET_RX_BUF) to queue 0.
 export function rxFrame(len: i32): bool {
   let q = 0;
-  if (vnReady[q] == 0) return false;
-  let num = vnNum[q]; if (num == 0) return false;
-  let desc = vnDesc[q], avail = vnDriver[q], used = vnDevice[q];
+  if (vnReady(q) == 0) return false;
+  let num = vnNum(q); if (num == 0) return false;
+  let desc = vnDesc(q), avail = vnDriver(q), used = vnDevice(q);
   let availIdx = g16(avail + 2);
-  if ((vnLastAvail[q] & 0xffff) == availIdx) return false; // no RX buffer posted
-  let head = g16(avail + 4 + <u64>((vnLastAvail[q] % num) * 2));
+  if ((vnLastAvail(q) & 0xffff) == availIdx) return false; // no RX buffer posted
+  let head = g16(avail + 4 + <u64>((vnLastAvail(q) % num) * 2));
   let dAddr = desc + <u64>(head * 16);
   let bufAddr = inDram(dAddr) ? load<u64>(ramOff(dAddr)) : 0;
   let bufLen = inDram(dAddr) ? load<u32>(ramOff(dAddr + 8)) : 0;
@@ -442,8 +490,8 @@ export function rxFrame(len: i32): bool {
   s32(used + 4 + <u64>((uIdx % num) * 8), head);
   s32(used + 8 + <u64>((uIdx % num) * 8), total);
   s16(used + 2, (uIdx + 1) & 0xffff);
-  vnLastAvail[q] = (vnLastAvail[q] + 1) & 0xffff;
-  vnInt |= 1;
+  setVnLastAvail(q, (vnLastAvail(q) + 1) & 0xffff);
+  D.vnInt |= 1;
   return true;
 }
 export function rxBufPtr(): i32 { return <i32>NET_RX_BUF; }
@@ -452,20 +500,18 @@ export function rxBufPtr(): i32 { return <i32>NET_RX_BUF; }
 // virtio-blk (virtio-mmio v2, device id 2) — a persistent disk. Block I/O bridges
 // to the host's COW overlay via the blkRead/blkWrite imports. Single request queue.
 // ===================================================================
-let vbStatus: u32 = 0, vbDevFeatSel: u32 = 0, vbQueueSel: u32 = 0, vbInt: u32 = 0;
-let vbNum: u32 = 0, vbReady: u32 = 0, vbLastAvail: u32 = 0;
-let vbDesc: u64 = 0, vbDriver: u64 = 0, vbDevice: u64 = 0;
-let vbCapacity: u64 = 0; // disk size in 512-byte sectors (0 = no disk)
+// virtio-blk persistent state is in the shared control block (Dev.vb* scalars);
+// vbChain* below stay per-instance scratch (single request at a time).
 let vbChainA = new StaticArray<u64>(16);
 let vbChainL = new StaticArray<u32>(16);
 
-export function setBlkCapacity(sectors: i32): void { vbCapacity = <u64>sectors; }
+export function setBlkCapacity(sectors: i32): void { D.vbCapacity = <u64>sectors; }
 
 function vbRead(off: u64, size: i32): u64 {
   if (off >= 0x100) {
     let c = off - 0x100;
-    if (c == 0) return vbCapacity & 0xffffffff;          // capacity lo
-    if (c == 4) return (vbCapacity >> 32) & 0xffffffff;  // capacity hi
+    if (c == 0) return D.vbCapacity & 0xffffffff;          // capacity lo
+    if (c == 4) return (D.vbCapacity >> 32) & 0xffffffff;  // capacity hi
     return 0;
   }
   switch (<i32>off) {
@@ -473,31 +519,31 @@ function vbRead(off: u64, size: i32): u64 {
     case 0x004: return 2;
     case 0x008: return 2;          // DeviceID = block
     case 0x00c: return 0x554d4551;
-    case 0x010: return vbDevFeatSel == 0 ? 0 : 1; // only VIRTIO_F_VERSION_1 (bit 32)
+    case 0x010: return D.vbDevFeatSel == 0 ? 0 : 1; // only VIRTIO_F_VERSION_1 (bit 32)
     case 0x034: return 256;
-    case 0x044: return vbReady;
-    case 0x060: return vbInt;
-    case 0x070: return vbStatus;
+    case 0x044: return D.vbReady;
+    case 0x060: return D.vbInt;
+    case 0x070: return D.vbStatus;
     default: return 0;
   }
 }
 function vbWrite(off: u64, v: u64): void {
   let val = <u32>(v & 0xffffffff);
   switch (<i32>off) {
-    case 0x014: vbDevFeatSel = val; return;
+    case 0x014: D.vbDevFeatSel = val; return;
     case 0x024: return;
-    case 0x030: vbQueueSel = val; return;
-    case 0x038: vbNum = val; return;
-    case 0x044: vbReady = val; return;
+    case 0x030: D.vbQueueSel = val; return;
+    case 0x038: D.vbNum = val; return;
+    case 0x044: D.vbReady = val; return;
     case 0x050: vbProcessReq(); return; // QueueNotify
-    case 0x064: vbInt &= ~val; return;
-    case 0x070: vbStatus = val; return;
-    case 0x080: vbDesc = (vbDesc & 0xffffffff00000000) | val; return;
-    case 0x084: vbDesc = (vbDesc & 0xffffffff) | (<u64>val << 32); return;
-    case 0x090: vbDriver = (vbDriver & 0xffffffff00000000) | val; return;
-    case 0x094: vbDriver = (vbDriver & 0xffffffff) | (<u64>val << 32); return;
-    case 0x0a0: vbDevice = (vbDevice & 0xffffffff00000000) | val; return;
-    case 0x0a4: vbDevice = (vbDevice & 0xffffffff) | (<u64>val << 32); return;
+    case 0x064: D.vbInt &= ~val; return;
+    case 0x070: D.vbStatus = val; return;
+    case 0x080: D.vbDesc = (D.vbDesc & 0xffffffff00000000) | val; return;
+    case 0x084: D.vbDesc = (D.vbDesc & 0xffffffff) | (<u64>val << 32); return;
+    case 0x090: D.vbDriver = (D.vbDriver & 0xffffffff00000000) | val; return;
+    case 0x094: D.vbDriver = (D.vbDriver & 0xffffffff) | (<u64>val << 32); return;
+    case 0x0a0: D.vbDevice = (D.vbDevice & 0xffffffff00000000) | val; return;
+    case 0x0a4: D.vbDevice = (D.vbDevice & 0xffffffff) | (<u64>val << 32); return;
     default: return;
   }
 }
@@ -505,11 +551,11 @@ function vbWrite(off: u64, v: u64): void {
 // Process each available request: descriptor[0] = 16-byte header (type, sector),
 // the middle descriptors = data, the last = a 1-byte status. type 0 = read, 1 = write.
 function vbProcessReq(): void {
-  if (vbReady == 0 || vbNum == 0) return;
-  let desc = vbDesc, avail = vbDriver, used = vbDevice;
+  if (D.vbReady == 0 || D.vbNum == 0) return;
+  let desc = D.vbDesc, avail = D.vbDriver, used = D.vbDevice;
   let availIdx = g16(avail + 2);
-  while ((vbLastAvail & 0xffff) != availIdx) {
-    let head = g16(avail + 4 + <u64>((vbLastAvail % vbNum) * 2));
+  while ((D.vbLastAvail & 0xffff) != availIdx) {
+    let head = g16(avail + 4 + <u64>((D.vbLastAvail % D.vbNum) * 2));
     // collect the descriptor chain
     let n = 0, d = head;
     for (let guard = 0; guard < 16; guard++) {
@@ -537,30 +583,28 @@ function vbProcessReq(): void {
     }
     if (n >= 2) store<u8>(ramOff(vbChainA[n - 1]), 0); // VIRTIO_BLK_S_OK
     let uIdx = g16(used + 2);
-    s32(used + 4 + <u64>((uIdx % vbNum) * 8), head);
-    s32(used + 8 + <u64>((uIdx % vbNum) * 8), totalData + 1);
+    s32(used + 4 + <u64>((uIdx % D.vbNum) * 8), head);
+    s32(used + 8 + <u64>((uIdx % D.vbNum) * 8), totalData + 1);
     s16(used + 2, (uIdx + 1) & 0xffff);
-    vbLastAvail = (vbLastAvail + 1) & 0xffff;
-    vbInt |= 1;
+    D.vbLastAvail = (D.vbLastAvail + 1) & 0xffff;
+    D.vbInt |= 1;
   }
 }
-function vbIrqPending(): bool { return vbInt != 0; }
+function vbIrqPending(): bool { return D.vbInt != 0; }
 
 // ===================================================================
 // virtio-9p (virtio-mmio v2, device id 9) — a host filesystem share. The device
 // is a dumb pipe: it shuttles the guest's 9P T-message to JS (`p9Request`) and
 // writes back the R-message the JS 9P server produces. Mount tag = "fnevol".
 // ===================================================================
-let vp9Status: u32 = 0, vp9DevFeatSel: u32 = 0, vp9Num: u32 = 0, vp9Ready: u32 = 0;
-let vp9LastAvail: u32 = 0, vp9Int: u32 = 0;
-let vp9Desc: u64 = 0, vp9Driver: u64 = 0, vp9Device: u64 = 0;
-let vp9Present: u32 = 0; // 1 once a host share is wired (else the DTB omits the node)
+// virtio-9p persistent state is in the shared control block (Dev.vp9* scalars);
+// vp9A/L/W below stay per-instance scratch; P9_TAG is a read-only constant.
 let vp9A = new StaticArray<u64>(16);
 let vp9L = new StaticArray<u32>(16);
 let vp9W = new StaticArray<bool>(16);
 const P9_TAG = StaticArray.fromArray<u32>([0x66, 0x6e, 0x65, 0x76, 0x6f, 0x6c]); // "fnevol"
 
-export function setP9Present(v: i32): void { vp9Present = <u32>v; }
+export function setP9Present(v: i32): void { D.vp9Present = <u32>v; }
 
 function vp9Read(off: u64, size: i32): u64 {
   if (off >= 0x100) {
@@ -577,29 +621,29 @@ function vp9Read(off: u64, size: i32): u64 {
     case 0x00c: return 0x554d4551;
     case 0x010: return 1;          // sel0: bit0 MOUNT_TAG · sel1: bit0 VERSION_1
     case 0x034: return 256;
-    case 0x044: return vp9Ready;
-    case 0x060: return vp9Int;
-    case 0x070: return vp9Status;
+    case 0x044: return D.vp9Ready;
+    case 0x060: return D.vp9Int;
+    case 0x070: return D.vp9Status;
     default: return 0;
   }
 }
 function vp9Write(off: u64, v: u64): void {
   let val = <u32>(v & 0xffffffff);
   switch (<i32>off) {
-    case 0x014: vp9DevFeatSel = val; return;
+    case 0x014: D.vp9DevFeatSel = val; return;
     case 0x024: return;
     case 0x030: return; // single queue
-    case 0x038: vp9Num = val; return;
-    case 0x044: vp9Ready = val; return;
+    case 0x038: D.vp9Num = val; return;
+    case 0x044: D.vp9Ready = val; return;
     case 0x050: vp9ProcessReq(); return;
-    case 0x064: vp9Int &= ~val; return;
-    case 0x070: vp9Status = val; return;
-    case 0x080: vp9Desc = (vp9Desc & 0xffffffff00000000) | val; return;
-    case 0x084: vp9Desc = (vp9Desc & 0xffffffff) | (<u64>val << 32); return;
-    case 0x090: vp9Driver = (vp9Driver & 0xffffffff00000000) | val; return;
-    case 0x094: vp9Driver = (vp9Driver & 0xffffffff) | (<u64>val << 32); return;
-    case 0x0a0: vp9Device = (vp9Device & 0xffffffff00000000) | val; return;
-    case 0x0a4: vp9Device = (vp9Device & 0xffffffff) | (<u64>val << 32); return;
+    case 0x064: D.vp9Int &= ~val; return;
+    case 0x070: D.vp9Status = val; return;
+    case 0x080: D.vp9Desc = (D.vp9Desc & 0xffffffff00000000) | val; return;
+    case 0x084: D.vp9Desc = (D.vp9Desc & 0xffffffff) | (<u64>val << 32); return;
+    case 0x090: D.vp9Driver = (D.vp9Driver & 0xffffffff00000000) | val; return;
+    case 0x094: D.vp9Driver = (D.vp9Driver & 0xffffffff) | (<u64>val << 32); return;
+    case 0x0a0: D.vp9Device = (D.vp9Device & 0xffffffff00000000) | val; return;
+    case 0x0a4: D.vp9Device = (D.vp9Device & 0xffffffff) | (<u64>val << 32); return;
     default: return;
   }
 }
@@ -607,11 +651,11 @@ function vp9Write(off: u64, v: u64): void {
 // Each request chain: readable descriptors = the T-message, writable = space for the
 // R-message. Gather the request into P9_REQ_BUF, let JS produce the reply, scatter it.
 function vp9ProcessReq(): void {
-  if (vp9Ready == 0 || vp9Num == 0) return;
-  let desc = vp9Desc, avail = vp9Driver, used = vp9Device;
+  if (D.vp9Ready == 0 || D.vp9Num == 0) return;
+  let desc = D.vp9Desc, avail = D.vp9Driver, used = D.vp9Device;
   let availIdx = g16(avail + 2);
-  while ((vp9LastAvail & 0xffff) != availIdx) {
-    let head = g16(avail + 4 + <u64>((vp9LastAvail % vp9Num) * 2));
+  while ((D.vp9LastAvail & 0xffff) != availIdx) {
+    let head = g16(avail + 4 + <u64>((D.vp9LastAvail % D.vp9Num) * 2));
     let n = 0, d = head;
     for (let guard = 0; guard < 16; guard++) {
       let dAddr = desc + <u64>(d * 16);
@@ -642,14 +686,14 @@ function vp9ProcessReq(): void {
       }
     }
     let uIdx = g16(used + 2);
-    s32(used + 4 + <u64>((uIdx % vp9Num) * 8), head);
-    s32(used + 8 + <u64>((uIdx % vp9Num) * 8), <u32>respLen);
+    s32(used + 4 + <u64>((uIdx % D.vp9Num) * 8), head);
+    s32(used + 8 + <u64>((uIdx % D.vp9Num) * 8), <u32>respLen);
     s16(used + 2, (uIdx + 1) & 0xffff);
-    vp9LastAvail = (vp9LastAvail + 1) & 0xffff;
-    vp9Int |= 1;
+    D.vp9LastAvail = (D.vp9LastAvail + 1) & 0xffff;
+    D.vp9Int |= 1;
   }
 }
-function vp9IrqPending(): bool { return vp9Int != 0; }
+function vp9IrqPending(): bool { return D.vp9Int != 0; }
 export function p9ReqPtr(): i32 { return <i32>P9_REQ_BUF; }
 export function p9RespPtr(): i32 { return <i32>P9_RESP_BUF; }
 
@@ -1176,6 +1220,7 @@ export function init(memMiB: i32): void {
   let have = <i32>memory.size();
   if (need > have) memory.grow(need - have);
   for (let i = 0; i < 32; i++) { X[i] = 0; F[i] = 0; }
+  setNetMac(0x52, 0x54, 0x00, 0x12, 0x34, 0x56); // default NIC MAC (control block is zeroed)
   flushTlb();
 }
 export function setReg(i: i32, v: u64): void { X[i] = v; }
@@ -1212,20 +1257,21 @@ export function saveState(): i32 {
   wv(fflags); wv(frm); wv(reservation); wv(reservationValid ? 1 : 0);
   wv(timerArmed ? 1 : 0); wv(softStip ? 1 : 0); wv(softSsip ? 1 : 0); wv(halted ? 1 : 0); wv(<u64>haltCode);
   wv(mtime); wv(sbiTimecmp);
-  wv(<u64>uIer); wv(<u64>uLcr); wv(<u64>uMcr); wv(<u64>uScr); wv(<u64>uDll); wv(<u64>uDlm); wv(uThrInt ? 1 : 0);
-  wv(<u64>rxHead); wv(<u64>rxTail);
-  for (let i = 0; i < 1024; i++) { store<u8>(STATE_BUF + stCur, rxBuf[i]); stCur += 1; }
-  for (let i = 0; i < 128; i++) wv(<u64>plicPrio[i]);
-  for (let i = 0; i < 4; i++) wv(<u64>plicPend[i]);
-  for (let i = 0; i < 8; i++) wv(<u64>plicEnable[i]);
-  for (let i = 0; i < 2; i++) wv(<u64>plicThresh[i]);
-  for (let i = 0; i < 8; i++) wv(<u64>plicClaimed[i]);
-  wv(<u64>vnStatus); wv(<u64>vnDevFeatSel); wv(<u64>vnDrvFeatSel); wv(<u64>vnQueueSel); wv(<u64>vnInt);
-  for (let i = 0; i < 2; i++) { wv(<u64>vnNum[i]); wv(<u64>vnReady[i]); wv(vnDesc[i]); wv(vnDriver[i]); wv(vnDevice[i]); wv(<u64>vnLastAvail[i]); }
-  wv(<u64>vbStatus); wv(<u64>vbDevFeatSel); wv(<u64>vbQueueSel); wv(<u64>vbInt); wv(<u64>vbNum); wv(<u64>vbReady); wv(<u64>vbLastAvail);
-  wv(vbDesc); wv(vbDriver); wv(vbDevice); wv(vbCapacity);
-  wv(<u64>vp9Status); wv(<u64>vp9DevFeatSel); wv(<u64>vp9Num); wv(<u64>vp9Ready); wv(<u64>vp9LastAvail); wv(<u64>vp9Int);
-  wv(vp9Desc); wv(vp9Driver); wv(vp9Device); wv(<u64>vp9Present);
+  wv(<u64>D.uIer); wv(<u64>D.uLcr); wv(<u64>D.uMcr); wv(<u64>D.uScr); wv(<u64>D.uDll); wv(<u64>D.uDlm); wv(D.uThrInt != 0 ? 1 : 0);
+  wv(<u64>D.rxHead); wv(<u64>D.rxTail);
+  for (let i = 0; i < 1024; i++) { store<u8>(STATE_BUF + stCur, <u8>rxbuf(i)); stCur += 1; }
+  for (let i = 0; i < 128; i++) wv(<u64>plicPrio(i));
+  for (let i = 0; i < 4; i++) wv(<u64>plicPend(i));
+  for (let i = 0; i < 8; i++) wv(<u64>plicEnable(i));
+  for (let i = 0; i < 2; i++) wv(<u64>plicThresh(i));
+  for (let i = 0; i < 8; i++) wv(<u64>plicClaimed(i));
+  wv(<u64>D.vnStatus); wv(<u64>D.vnDevFeatSel); wv(<u64>D.vnDrvFeatSel); wv(<u64>D.vnQueueSel); wv(<u64>D.vnInt);
+  for (let i = 0; i < 2; i++) { wv(<u64>vnNum(i)); wv(<u64>vnReady(i)); wv(vnDesc(i)); wv(vnDriver(i)); wv(vnDevice(i)); wv(<u64>vnLastAvail(i)); }
+  for (let i = 0; i < 6; i++) wv(<u64>macByte(i));
+  wv(<u64>D.vbStatus); wv(<u64>D.vbDevFeatSel); wv(<u64>D.vbQueueSel); wv(<u64>D.vbInt); wv(<u64>D.vbNum); wv(<u64>D.vbReady); wv(<u64>D.vbLastAvail);
+  wv(D.vbDesc); wv(D.vbDriver); wv(D.vbDevice); wv(D.vbCapacity);
+  wv(<u64>D.vp9Status); wv(<u64>D.vp9DevFeatSel); wv(<u64>D.vp9Num); wv(<u64>D.vp9Ready); wv(<u64>D.vp9LastAvail); wv(<u64>D.vp9Int);
+  wv(D.vp9Desc); wv(D.vp9Driver); wv(D.vp9Device); wv(<u64>D.vp9Present);
   return <i32>stCur;
 }
 
@@ -1239,19 +1285,20 @@ export function loadState(): void {
   fflags = rv(); frm = rv(); reservation = rv(); reservationValid = rv() != 0;
   timerArmed = rv() != 0; softStip = rv() != 0; softSsip = rv() != 0; halted = rv() != 0; haltCode = <i32>rv();
   mtime = rv(); sbiTimecmp = rv();
-  uIer = <i32>rv(); uLcr = <i32>rv(); uMcr = <i32>rv(); uScr = <i32>rv(); uDll = <i32>rv(); uDlm = <i32>rv(); uThrInt = rv() != 0;
-  rxHead = <i32>rv(); rxTail = <i32>rv();
-  for (let i = 0; i < 1024; i++) { rxBuf[i] = load<u8>(STATE_BUF + stCur); stCur += 1; }
-  for (let i = 0; i < 128; i++) plicPrio[i] = <u32>rv();
-  for (let i = 0; i < 4; i++) plicPend[i] = <u32>rv();
-  for (let i = 0; i < 8; i++) plicEnable[i] = <u32>rv();
-  for (let i = 0; i < 2; i++) plicThresh[i] = <u32>rv();
-  for (let i = 0; i < 8; i++) plicClaimed[i] = <u32>rv();
-  vnStatus = <u32>rv(); vnDevFeatSel = <u32>rv(); vnDrvFeatSel = <u32>rv(); vnQueueSel = <u32>rv(); vnInt = <u32>rv();
-  for (let i = 0; i < 2; i++) { vnNum[i] = <u32>rv(); vnReady[i] = <u32>rv(); vnDesc[i] = rv(); vnDriver[i] = rv(); vnDevice[i] = rv(); vnLastAvail[i] = <u32>rv(); }
-  vbStatus = <u32>rv(); vbDevFeatSel = <u32>rv(); vbQueueSel = <u32>rv(); vbInt = <u32>rv(); vbNum = <u32>rv(); vbReady = <u32>rv(); vbLastAvail = <u32>rv();
-  vbDesc = rv(); vbDriver = rv(); vbDevice = rv(); vbCapacity = rv();
-  vp9Status = <u32>rv(); vp9DevFeatSel = <u32>rv(); vp9Num = <u32>rv(); vp9Ready = <u32>rv(); vp9LastAvail = <u32>rv(); vp9Int = <u32>rv();
-  vp9Desc = rv(); vp9Driver = rv(); vp9Device = rv(); vp9Present = <u32>rv();
+  D.uIer = <i32>rv(); D.uLcr = <i32>rv(); D.uMcr = <i32>rv(); D.uScr = <i32>rv(); D.uDll = <i32>rv(); D.uDlm = <i32>rv(); D.uThrInt = rv() != 0 ? 1 : 0;
+  D.rxHead = <i32>rv(); D.rxTail = <i32>rv();
+  for (let i = 0; i < 1024; i++) { setRxbuf(i, load<u8>(STATE_BUF + stCur)); stCur += 1; }
+  for (let i = 0; i < 128; i++) setPlicPrio(i, <u32>rv());
+  for (let i = 0; i < 4; i++) setPlicPend(i, <u32>rv());
+  for (let i = 0; i < 8; i++) setPlicEnable(i, <u32>rv());
+  for (let i = 0; i < 2; i++) setPlicThresh(i, <u32>rv());
+  for (let i = 0; i < 8; i++) setPlicClaimed(i, <u32>rv());
+  D.vnStatus = <u32>rv(); D.vnDevFeatSel = <u32>rv(); D.vnDrvFeatSel = <u32>rv(); D.vnQueueSel = <u32>rv(); D.vnInt = <u32>rv();
+  for (let i = 0; i < 2; i++) { setVnNum(i, <u32>rv()); setVnReady(i, <u32>rv()); setVnDesc(i, rv()); setVnDriver(i, rv()); setVnDevice(i, rv()); setVnLastAvail(i, <u32>rv()); }
+  for (let i = 0; i < 6; i++) store<u32>(O_MAC + (<usize>i << 2), <u32>rv());
+  D.vbStatus = <u32>rv(); D.vbDevFeatSel = <u32>rv(); D.vbQueueSel = <u32>rv(); D.vbInt = <u32>rv(); D.vbNum = <u32>rv(); D.vbReady = <u32>rv(); D.vbLastAvail = <u32>rv();
+  D.vbDesc = rv(); D.vbDriver = rv(); D.vbDevice = rv(); D.vbCapacity = rv();
+  D.vp9Status = <u32>rv(); D.vp9DevFeatSel = <u32>rv(); D.vp9Num = <u32>rv(); D.vp9Ready = <u32>rv(); D.vp9LastAvail = <u32>rv(); D.vp9Int = <u32>rv();
+  D.vp9Desc = rv(); D.vp9Driver = rv(); D.vp9Device = rv(); D.vp9Present = <u32>rv();
   flushTlb();
 }

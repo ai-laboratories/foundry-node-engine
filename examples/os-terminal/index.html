@@ -10,12 +10,12 @@
       #ff-content .xterm-viewport { border-radius: 0 0 var(--radius) var(--radius); }
       .xterm-screen canvas { border-radius: 0 0 var(--radius) var(--radius); }
       #term-wrap { flex: 1; padding: 12px; background: transparent; }
-      #vm-bar { display: flex; gap: 6px; align-items: center; padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); flex-wrap: wrap; }
-      #vm-bar button { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 7px; border: 1px solid rgba(94,234,212,0.25); background: rgba(94,234,212,0.08); color: var(--teal, #5eead4); cursor: pointer; }
-      #vm-bar button:hover { background: rgba(94,234,212,0.16); }
-      #vm-bar button:disabled { opacity: 0.4; cursor: default; }
-      #vm-bar .sep { flex: 1; }
-      #vm-bar .note { font-size: 10.5px; color: var(--dim, #93a0b8); }
+      /* VM snapshot buttons live in the page toolbar, on the SAME ROW as ▶ Run */
+      #vm-controls { display: inline-flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+      #vm-controls .vm-snap { font-size: 11.5px; padding: 6px 11px; }
+      #vm-controls #vm-reset { border-color: rgba(251,113,133,0.4); color: #fb7185; }
+      #vm-controls #vm-reset:hover { background: rgba(251,113,133,0.12); border-color: rgba(251,113,133,0.6); }
+      #vm-note { font-size: 11px; color: var(--ink-dim, #93a0b8); }
     </style>
   </head>
   <body>
@@ -74,17 +74,22 @@
         head.innerHTML = `<span class="lbl">linux console (ttyS0)</span><span style="font-size:10.5px;color:var(--teal);">riscv64 · WASM · ${MEM_MIB} MiB</span>`;
         panel.appendChild(head);
 
-        // ── the VM snapshot toolbar ──────────────────────────────────────────
-        const bar = document.createElement("div");
-        bar.id = "vm-bar";
+        // ── the VM snapshot controls — placed on the SAME ROW as ▶ Run ────────
+        // Not inside the terminal panel: Save / Download / Upload / Reset sit right
+        // next to ▶ Run so Reset is always easy to find. #ff-controls is NOT cleared
+        // between runs, so drop any stale group from a previous ▶ Run first.
+        const controls = document.getElementById("ff-controls");
+        document.getElementById("vm-controls")?.remove();
+        const bar = document.createElement("span");
+        bar.id = "vm-controls";
         bar.innerHTML =
-          `<button id="vm-save" title="Freeze the whole VM into your browser; a page refresh resumes it">💾 Save state</button>` +
-          `<button id="vm-dl" title="Download the VM snapshot as a file">⬇ Download</button>` +
-          `<button id="vm-up" title="Restore a VM snapshot from a file">⬆ Upload</button>` +
-          `<button id="vm-reset" title="Wipe the saved snapshot and reboot fresh">↻ Reset</button>` +
-          `<span class="sep"></span><span class="note" id="vm-note"></span>` +
+          `<button id="vm-save" class="ff-btn vm-snap" title="Freeze the whole VM into your browser; a page refresh resumes it">💾 Save state</button>` +
+          `<button id="vm-dl" class="ff-btn vm-snap" title="Download the VM snapshot as a file">⬇ Download</button>` +
+          `<button id="vm-up" class="ff-btn vm-snap" title="Restore a VM snapshot from a file">⬆ Upload</button>` +
+          `<button id="vm-reset" class="ff-btn vm-snap" title="Wipe the saved snapshot and reboot fresh from a clean OS">↻ Reset</button>` +
+          `<span id="vm-note"></span>` +
           `<input id="vm-file" type="file" accept=".vmsnap,application/octet-stream" style="display:none" />`;
-        panel.appendChild(bar);
+        controls.appendChild(bar);
         const $ = (id) => bar.querySelector(id);
         const note = (t) => ($("#vm-note").textContent = t);
 
@@ -135,7 +140,7 @@
           bootArgs: "earlycon=uart8250,mmio,0x10000000 console=ttyS0 nosoftlockup nowatchdog",
           osWorkerFactory: () => createInlineWorker(osWorkerSrc),
         });
-        ui.onStop(() => { clearInterval(autosave); try { os.kill(); } catch (e) {} });
+        ui.onStop(() => { clearInterval(autosave); bar.remove(); try { os.kill(); } catch (e) {} });
         os.bindTerminal(term);
 
         // resume: once the machine is up, overwrite it with the saved snapshot

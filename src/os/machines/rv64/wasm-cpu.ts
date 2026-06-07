@@ -24,6 +24,19 @@ const KERNEL_LOAD = 0x80200000n;
 const MEDELEG = 0xb1ffn;
 const MIDELEG = 0x222n;
 
+// --- M5: shared WASM memory ----------------------------------------------
+// The core now imports a SHARED linear memory (a SharedArrayBuffer) so the same
+// guest RAM can back several hart threads (SMP). `RAM_BASE` (0x100000) precedes the
+// guest DRAM in linear memory; the memory is sized exactly to `memMiB` (no grow —
+// the asm `init()` grow becomes a no-op), keeping physical use proportional to RAM.
+const WASM_PAGE = 65536;
+const RAM_BASE_BYTES = 0x100000;
+/** Linear-memory pages needed to hold the control region + `memMiB` of guest RAM. */
+export const pagesForMem = (memMiB: number): number => Math.ceil((RAM_BASE_BYTES + memMiB * 1024 * 1024) / WASM_PAGE);
+/** Build the shared memory backing a VM's guest RAM (one per VM, shared by its harts). */
+export const makeSharedMemory = (memMiB: number): WebAssembly.Memory =>
+  new WebAssembly.Memory({ initial: pagesForMem(memMiB), maximum: pagesForMem(memMiB), shared: true });
+
 interface CoreExports {
   memory: WebAssembly.Memory;
   init(memMiB: number): void;
@@ -67,6 +80,8 @@ export interface BlockBackend {
 export class WasmRv64 {
   private ex: CoreExports;
   private mem!: Uint8Array;
+  /** The VM's SHARED guest memory (a SharedArrayBuffer) — one per VM, shared by its harts. */
+  readonly memory: WebAssembly.Memory;
   ramBase = 0;
   dramBase = 0n;
   private memBytes = 0;
@@ -80,11 +95,16 @@ export class WasmRv64 {
     onConsole: (byte: number) => void,
     onNetTx?: (frame: Uint8Array) => void,
     block?: BlockBackend,
+    memMiB = 256,
+    sharedMemory?: WebAssembly.Memory,
   ) {
     this.onNetTx = onNetTx;
     this.block = block;
+    // Create (or adopt, for SMP) the shared memory and import it into the core.
+    this.memory = sharedMemory ?? makeSharedMemory(memMiB);
     const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm as unknown as BufferSource), {
       env: {
+        memory: this.memory,
         consoleOut: (b: number) => onConsole(b & 0xff),
         // A guest TX Ethernet frame at [ptr, ptr+len) in linear memory → the NAT.
         netOut: (ptr: number, len: number) => {
@@ -139,7 +159,7 @@ export class WasmRv64 {
   /** Allocate `memMiB` of guest RAM (grows the wasm memory) and reset the hart. */
   init(memMiB: number): void {
     this.ex.init(memMiB);
-    this.mem = new Uint8Array(this.ex.memory.buffer); // re-view after grow
+    this.mem = new Uint8Array(this.memory.buffer); // the VM's shared guest RAM
     this.ramBase = this.ex.ramBaseAddr();
     this.dramBase = this.ex.dramBaseAddr();
     this.memBytes = memMiB * 1024 * 1024;
@@ -251,7 +271,7 @@ export interface WasmLinuxMachine {
 export function bootLinuxWasm(opts: WasmBootOptions): WasmLinuxMachine {
   const memMiB = opts.memMiB ?? 256;
   const ticks = opts.ticksPerInsn ?? 4n;
-  const core = new WasmRv64(opts.wasm, opts.onConsole, opts.onNetTx, opts.block);
+  const core = new WasmRv64(opts.wasm, opts.onConsole, opts.onNetTx, opts.block, memMiB);
   core.init(memMiB);
   if (opts.mac) core.setNetMac(opts.mac);
   if (opts.block) core.setBlkCapacity(opts.block.sectors);

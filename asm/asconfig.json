@@ -10,6 +10,9 @@
   },
   "options": {
     "exportRuntime": false,
-    "runtime": "stub"
+    "runtime": "stub",
+    "importMemory": true,
+    "sharedMemory": true,
+    "maximumMemory": 32784
   }
 }
