@@ -14,7 +14,10 @@
 > product model becomes **dual**: *JS‑in‑worker* (FNE today) **+** *OS‑in‑worker*
 > (this engine).
 >
-> **Non‑goals (v1):** x86 binary compatibility, a JIT, SMP, GUI/framebuffer.
+> **Non‑goals (v1 = M0–M4):** x86 binary compatibility, a JIT, SMP, GUI/framebuffer.
+> **Upgraded for M5:** **SMP is now in scope** — M5 delivers **true‑parallel** multi‑hart
+> (≥2 host threads / shared wasm memory / real atomics), VMs **default to 2 vCPUs**. See
+> [os-engine-M5.md](./os-engine-M5.md). (x86‑64 + JIT remain M5 too.)
 
 ---
 
@@ -60,7 +63,7 @@ this document resolves so implementation is unblocked.
 | 7 | Home + reuse | New **`src/os/`** subsystem reusing FNE's worker stack | ~80% of host plumbing already exists (§2). |
 | 8 | **Machine layout** | Follow the **QEMU `virt`** memory map + device set | Stock kernels/DTBs "just work"; makes the QEMU diff‑oracle apples‑to‑apples. |
 | 9 | **Firmware / SBI** | **Own minimal SBI shim**; emulate M/S/U; boot kernel in S‑mode | Keeps the whole boot path own‑IP; SBI is a tiny call interface; avoids bundling OpenSBI. (Fallback: OpenSBI is BSD‑2 and shippable if ever needed.) |
-| 10 | **Harts** | **Single hart** (no SMP) in v1 | Eliminates SMP atomics/RFENCE/IPI complexity; SMP is a later optimisation. |
+| 10 | **Harts** | **Single hart** for v1 (M0–M4); **M5 upgrades to true‑parallel SMP, default 2 vCPUs** | v1 eliminated SMP atomics/RFENCE/IPI complexity to reach a Linux boot fast. **M5 reverses this**: real multithreading — ≥2 harts on ≥2 Web‑Worker threads sharing one wasm memory, real LR/SC+AMO atomics, device state moved to a shared control block, SBI HSM bring‑up, per‑hart PLIC contexts, N‑CPU DTB. NOT time‑sliced (that gives no speedup). See [os-engine-M5.md](./os-engine-M5.md) §1–§5. |
 | 11 | **Run‑loop ownership** | The **WASM core owns the inner loop AND the devices**, runs an instruction budget per `run(n)` call; only `consoleOut` crosses to JS | Keeps the *entire* hot path — incl. the per‑instruction interrupt check — native; guest RAM is WASM linear memory. *(Original plan exited to JS for MMIO; moving devices in‑module was the 2.8→28 MIPS fix.)* |
 | 12 | **Execution tier** | **Interpreter only** in v1; block‑translation JIT deferred to M5 | An interpreter boots Linux (JSLinux proves it). Add JIT only if throughput demands. |
 | 13 | **Disk model** | **Raw block device**: immutable base via HTTP **byte‑range** + **copy‑on‑write sector overlay** in IndexedDB | The CheerpOS disk model, clean‑room. Filesystem (ext4/squashfs) is the guest's concern. |
@@ -401,7 +404,7 @@ asm/rv64.ts + asm/asconfig.json  # AssemblyScript source → rv64-core.wasm (`pn
 | **M2** ✅ | **Boot Linux** | **DONE** — stock **riscv64 Linux 6.11 + BusyBox boots to an interactive shell** (`uname`→riscv64, `echo $((6*7))`→42). Added S/U modes + Sv39 MMU + F/D + clean‑room SBI + minimal DTB + 2‑context PLIC + the boot protocol; validated vs the QEMU oracle. Rootfs is an initramfs (no virtio needed). Also compiled to **WASM (AssemblyScript, native i64): ~17× faster — boots in ~10 s @ 28 MIPS**. See [os-engine-M2.md](./os-engine-M2.md). | **CheerpOS parity (owned), exceeded** |
 | **M3** ✅ | Persist + dual | **DONE** — **virtio‑blk persistent disk** (`/dev/vda`; guest writes survive a refresh via the COW overlay → IndexedDB) + the **dual model** (`DualTerminal` + an `os` command: the FNE Node shell and a FoundryOS Linux VM share one xterm, each in its own worker). See [os-engine-M3.md](./os-engine-M3.md). | WebContainer‑/CheerpOS‑class persistence + the dual model |
 | **M4** ✅ | Net + 9p | **DONE** — (1) **networking**: virtio‑net + a clean‑room slirp NAT (ARP/DHCP/DNS/ICMP + TCP→`fetch`) → DHCP IP + `wget http://…` reaches the real internet (browser via a same‑origin CORS proxy; `ping` to any address works too — NAT‑synthesized); (2) **virtio‑9p**: mount FNE's `MemoryVolume` in the guest, bidirectionally (the capability CheerpOS never had); (3) **VM snapshot**: capture CPU + all devices + guest RAM, resume in a fresh core (resume‑not‑reboot), exposed on the handle (`os.snapshotVm`/`restoreVm`) + a save/download/upload/reset + resume‑on‑refresh UI; (4) **multi‑VM LAN**: several VMs on one in‑browser **`VirtualRouter`** (a NAT router/gateway + integrated L2 switch) — distinct DHCP IPs + auto‑assigned MACs, real VM↔VM ping, shared internet egress; (5) **2 GiB** guest RAM. See [os-engine-M4.md](./os-engine-M4.md). | **exceeds** CheerpOS |
-| **M5** | Scale (opt) | Block‑translation JIT (RV→wasm) if needed; begin an x86‑64 core. | speed; broader ISA |
+| **M5** | Scale + reach | **(1) TRUE‑PARALLEL SMP — the headline:** each VM runs ≥2 RISC‑V harts on ≥2 Web‑Worker threads sharing one wasm memory (real atomics, shared device control block, SBI HSM, per‑hart PLIC, N‑CPU DTB) → actual ~2× speedup, **VMs default to 2 vCPUs** (not time‑sliced). Phased M5a shared‑mem core → M5b real atomics → M5c 2nd hart boots SMP Linux → M5d default 2 vCPUs + perf. **(2)** inbound preview of guest‑hosted servers via the service‑worker bridge (reverse‑NAT). **(3)** full TCP via a WebSocket relay. **(4)** block‑translation JIT (RV→wasm). **(5)** begin an x86‑64 core. See [os-engine-M5.md](./os-engine-M5.md). | speed (real cores); reach |
 
 **The cut line for "owned CheerpOS parity" is M2–M3.** Everything after is upside.
 
